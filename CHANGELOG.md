@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- **Security: the deploy sudoers drop-in pins `upgrade.sh` arguments.** The
+  deploy user may run `upgrade.sh` as root only as `upgrade.sh <bin>`,
+  `--skip-backup <bin>`, `--check <bin>` and `--rollback`, where `<bin>` is the
+  CD build's release binary (`/home/<user>/.cargo-target/knishio-validator/release/knishio-validator`,
+  or under `/root` for `root`). Earlier drop-ins allowed any argument, so the
+  deploy user could have root install any file as the validator binary.
+  `deploy upgrade --binary <other path>` now stops at the sudo pre-flight and
+  says so; run `upgrade.sh` as root yourself for a binary elsewhere.
+- **Security: `deploy bootstrap` tightens ownership.** `/etc/knishio` is
+  `root:knishio` 750 and the secrets and `.env` are `root:knishio` 640, so the
+  validator can read but not change them; re-running bootstrap on an existing
+  host applies the same ownership to files it preserves, and stops if one of
+  them is a symbolic link. The database password no longer appears on a `psql`
+  command line. Deploy-time database dumps move to `/var/backups/knishio`
+  (root only, 600) and the weekly prune follows them; dumps already in
+  `/var/lib/knishio/backups` are moved there. The readiness probe
+  (`knishio-health.service`) runs as `knishio` instead of root.
+- **Deploy failure hook.** The generated `knishio-deploy-build.sh` reports the
+  failing line and exit code when a deploy step fails, and runs
+  `DEPLOY_ALERT_CMD` (if set) with `DEPLOY_FAIL_LINE` and `DEPLOY_FAIL_RC` in its
+  environment.
+- **Existing hosts need a one-time change as root** to get this layout (new
+  `upgrade.sh`, re-rendered sudoers drop-in, ownership of `/etc/knishio`, the
+  backup directory, the service units): see the validator's
+  `deploy/BARE-METAL-DEPLOYMENT.md` §11, "Moving an existing host to the
+  hardened layout".
+
 ## 0.2.12
 
 - **knishio-client 2.3.1** (was 2.3.0). The bench and every command that signs

@@ -89,6 +89,51 @@ fn bootstrap_artifact_invariants() {
     // so bootstrap stays byte-identical for anyone not configuring a channel.
     assert!(!s.contains("Environment=ALERT_CMD="), "ALERT_CMD must be absent unless requested");
     assert!(!s.contains("Environment=PING_URL="), "PING_URL must be absent unless requested");
+
+    // PROD-009 hardening invariants:
+    // - DB password never placed on psql argv (uses \getenv + \gexec)
+    assert!(s.contains("\\getenv dbpass DBPASS"));
+    assert!(!s.contains("WITH PASSWORD '${DBPASS}'"));
+    // - /etc/knishio and secrets are root:knishio 750/640 (validator cannot tamper)
+    assert!(s.contains("install -d -m 750 -o root -g knishio /etc/knishio"));
+    assert!(s.contains("install -d -m 700 -o root -g root /var/backups/knishio"));
+    // ... on a fresh host AND on a re-run over an existing host ("already present" branches).
+    assert_eq!(
+        s.matches("chown root:knishio /etc/knishio/jwt.secret /etc/knishio/kem.secret").count(),
+        2,
+        "secrets must be re-owned in both the create and the preserve branch"
+    );
+    assert_eq!(s.matches("chmod 640 /etc/knishio/jwt.secret /etc/knishio/kem.secret").count(), 2);
+    assert_eq!(
+        s.matches("chown root:knishio /etc/knishio/.env && chmod 640 /etc/knishio/.env").count(),
+        2,
+        ".env must be re-owned in both the create and the preserve branch"
+    );
+    assert!(s.contains("chown root:knishio /etc/knishio && chmod 750 /etc/knishio"));
+    // Root must refuse to chown through a link the knishio user planted under /etc/knishio.
+    let link_gate = s
+        .find("for f in /etc/knishio/jwt.secret /etc/knishio/kem.secret /etc/knishio/.env; do")
+        .expect("symlink gate");
+    let preserve = s.find("secrets already present").expect("preserve branch");
+    assert!(link_gate < preserve, "symlink gate must run before any chown of the secrets");
+    // - knishio-health.service drops root to knishio:knishio; a state file left by the root-run
+    //   probe is re-owned (without following links) before the unit is written.
+    assert!(s.contains("User=knishio\nGroup=knishio"));
+    let state_chown = s
+        .find("chown -h knishio:knishio /var/lib/knishio/health-monitor.state")
+        .expect("health state chown");
+    let health_unit = s.find("cat > /etc/systemd/system/knishio-health.service").expect("health unit");
+    assert!(state_chown < health_unit, "state file must be re-owned before the unit runs as knishio");
+    // - backups live in the root-only /var/backups/knishio; dumps from the old location move there.
+    assert!(s.contains("ExecStart=/usr/bin/find /var/backups/knishio -name 'knishio-*.sql'"));
+    assert!(!s.contains("find /var/lib/knishio/backups"), "prune must not target the old dir");
+    let backups_dir = s.find("install -d -m 700 -o root -g root /var/backups/knishio").unwrap();
+    let migrate = s.find("for f in /var/lib/knishio/backups/knishio-*.sql; do").expect("dump move");
+    assert!(backups_dir < migrate, "the root-only dir must exist before old dumps move into it");
+    assert!(s.contains("mv -n -- \"$f\" \"$dest\""));
+    assert!(s.contains("chown root:root -- \"$dest\""));
+    assert!(s.contains("chmod 600 -- \"$dest\""));
+    assert!(s.contains("rmdir /var/lib/knishio/backups 2>/dev/null || true"));
 }
 
 /// The alerting channel is opt-in, so the flags must actually reach the generated unit —
@@ -246,6 +291,10 @@ fn forge_pair_invariants() {
     assert!(
         b.contains("make -n deploy-gate"),
         "gate call must be guarded for older validator revisions"
+    );
+    assert!(
+        b.contains("trap 'on_deploy_err $LINENO' ERR"),
+        "PROD-009 D-4: deploy build script must trap failures with diagnostic output"
     );
 }
 

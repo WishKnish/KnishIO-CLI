@@ -9,7 +9,7 @@
 use anyhow::Result;
 
 use super::ssh::SshHost;
-use super::{SUDO_UPGRADE, sudoers_content, user_of};
+use super::{SUDO_UPGRADE, pinned_build_binary, sudoers_content, user_of};
 use crate::output;
 
 pub async fn upgrade(
@@ -19,12 +19,13 @@ pub async fn upgrade(
     execute: bool,
     readyz_url: Option<&str>,
 ) -> Result<()> {
-    let remote_cmd = if rollback {
-        format!("sudo -n {} --rollback", SUDO_UPGRADE)
+    let upgrade_invocation = if rollback {
+        format!("{} --rollback", SUDO_UPGRADE)
     } else {
         let bin = binary.unwrap_or("$HOME/.cargo-target/knishio-validator/release/knishio-validator");
-        format!("sudo -n {} {}", SUDO_UPGRADE, bin)
+        format!("{} {}", SUDO_UPGRADE, bin)
     };
+    let remote_cmd = format!("sudo -n {}", upgrade_invocation);
 
     if !execute {
         println!("# knishio deploy upgrade — command (re-run with --execute to run it):");
@@ -34,15 +35,28 @@ pub async fn upgrade(
 
     let h = SshHost(host.to_string());
 
-    // Preflight: the scoped sudoers grant must exist, or the remote sudo -n
-    // will fail obscurely. Fall back to artifact mode with the exact fix.
-    if !h.has_sudo_grant(SUDO_UPGRADE).await {
-        output::error(&format!(
-            "{} has no NOPASSWD grant for {} — `deploy bootstrap` installs it. \
-             Expected /etc/sudoers.d/knishio-deploy content:",
-            host, SUDO_UPGRADE
-        ));
-        eprintln!("{}", sudoers_content(user_of(host)));
+    // Preflight: sudoers pins exact upgrade.sh arguments (PROD-009 H-1), so
+    // `sudo -n -l` must check the exact command+args we are about to invoke.
+    if !h.has_sudo_grant(&upgrade_invocation).await {
+        let user = user_of(host);
+        if let Some(custom_bin) = binary {
+            output::error(&format!(
+                "{} has no NOPASSWD grant for `{} {}` — the default sudoers drop-in pins \
+                 only `{}` (and `--rollback`) to prevent arbitrary-binary root swaps. \
+                 Use the default build path or run upgrade.sh interactively as root:",
+                host,
+                SUDO_UPGRADE,
+                custom_bin,
+                pinned_build_binary(user)
+            ));
+        } else {
+            output::error(&format!(
+                "{} has no NOPASSWD grant for `{}` — `deploy bootstrap` installs it. \
+                 Expected /etc/sudoers.d/knishio-deploy content:",
+                host, upgrade_invocation
+            ));
+        }
+        eprintln!("{}", sudoers_content(user));
         anyhow::bail!("sudo preflight failed on {}", host);
     }
 

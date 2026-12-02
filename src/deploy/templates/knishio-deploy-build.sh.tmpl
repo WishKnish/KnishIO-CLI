@@ -2,6 +2,16 @@
 # Build + safe binary swap, called by the Forge deploy script (which must stay
 # a minimal ASCII template — multi-line content breaks Forge's expansion).
 set -euo pipefail
+on_deploy_err() {
+  local rc=$?
+  local line=${1:-unknown}
+  echo "DEPLOY FAILED at line ${line} (exit ${rc}) in $(pwd)" >&2
+  if [ -n "${DEPLOY_ALERT_CMD:-}" ]; then
+    DEPLOY_FAIL_LINE="$line" DEPLOY_FAIL_RC="$rc" bash -c "$DEPLOY_ALERT_CMD" || true
+  fi
+  exit "$rc"
+}
+trap 'on_deploy_err $LINENO' ERR
 {{LOCK_RESTORE_LINE}}
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_TARGET_DIR="$HOME/.cargo-target/knishio-validator"

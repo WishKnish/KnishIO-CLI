@@ -33,7 +33,11 @@ echo "== Runbook §2: provision database (F-13: uuid-ossp MUST be pre-created �
 if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='knishio'" | grep -q 1; then
   DBPASS=$(openssl rand -hex 24)   # hex, never base64 — +/= break DSN parsing
   sudo -u postgres psql -c "CREATE DATABASE knishio;"
-  sudo -u postgres psql -c "CREATE USER knishio WITH PASSWORD '${DBPASS}';"
+  # Pass DBPASS via environment + psql \getenv/\gexec so the password never appears in argv (PROD-009).
+  DBPASS="$DBPASS" sudo -u postgres --preserve-env=DBPASS psql -X -v ON_ERROR_STOP=1 <<'SQL'
+\getenv dbpass DBPASS
+SELECT format('CREATE USER knishio WITH PASSWORD %L', :'dbpass') \gexec
+SQL
   sudo -u postgres psql -d knishio <<'SQL'
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -68,7 +72,30 @@ grep -q "$COMPUTED" SHAKE256SUMS || { echo "FATAL: SHAKE256 mismatch — tarball
 install -m 755 -o root -g root knishio-validator         /usr/local/bin/
 install -m 644 -o root -g root knishio-validator.service /etc/systemd/system/
 install -d -m 700 -o knishio -g knishio /var/lib/knishio
-install -d -m 750 -o knishio -g knishio /etc/knishio
+install -d -m 750 -o root -g knishio /etc/knishio
+chown root:knishio /etc/knishio && chmod 750 /etc/knishio   # also on hosts where it already existed
+install -d -m 700 -o root -g root /var/backups/knishio
+# Hosts bootstrapped before this layout kept deploy-time dumps in /var/lib/knishio/backups,
+# a directory the knishio user can write. Move them into the root-only directory; an entry
+# that is not a regular file is skipped, and a moved link is deleted, never followed.
+if [ -d /var/lib/knishio/backups ] && [ ! -L /var/lib/knishio/backups ]; then
+  for f in /var/lib/knishio/backups/knishio-*.sql; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    dest="/var/backups/knishio/${f##*/}"
+    mv -n -- "$f" "$dest" || true
+    if [ -L "$dest" ]; then rm -f -- "$dest"; continue; fi
+    [ -f "$dest" ] || continue
+    chown root:root -- "$dest"
+    chmod 600 -- "$dest"
+  done
+  rmdir /var/lib/knishio/backups 2>/dev/null || true
+fi
+# Hosts bootstrapped before root:knishio ownership let the knishio user replace these files;
+# /etc/knishio is root-owned from the line above, so this check cannot race. Root never
+# chowns through a link.
+for f in /etc/knishio/jwt.secret /etc/knishio/kem.secret /etc/knishio/.env; do
+  [ ! -L "$f" ] || { echo "FATAL: $f is a symbolic link — inspect /etc/knishio, then re-run"; exit 1; }
+done
 install -m 755 -o root -g root upgrade.sh health-monitor.sh /usr/local/bin/
 # Guarded: tarballs built before the disk-prune work (F-20) do not carry this script, and a
 # bare `install` of a missing file would abort the whole bootstrap under `set -e`. Same
@@ -88,10 +115,12 @@ if [ ! -f /etc/knishio/jwt.secret ]; then
   (umask 077
    openssl rand -hex 48 | tr -d '\n' > /etc/knishio/jwt.secret
    openssl rand -hex 48 | tr -d '\n' > /etc/knishio/kem.secret)
-  chown knishio:knishio /etc/knishio/jwt.secret /etc/knishio/kem.secret
-  chmod 600 /etc/knishio/jwt.secret /etc/knishio/kem.secret
+  chown root:knishio /etc/knishio/jwt.secret /etc/knishio/kem.secret
+  chmod 640 /etc/knishio/jwt.secret /etc/knishio/kem.secret
 else
-  echo "secrets already present — preserving"
+  echo "secrets already present — preserving (owner root:knishio, mode 640)"
+  chown root:knishio /etc/knishio/jwt.secret /etc/knishio/kem.secret
+  chmod 640 /etc/knishio/jwt.secret /etc/knishio/kem.secret
 fi
 if [ ! -f /etc/knishio/.env ]; then
   [ -n "$DBPASS" ] || { echo "FATAL: no .env yet but DB pre-existed — set DATABASE_URL manually in /etc/knishio/.env"; exit 1; }
@@ -99,9 +128,10 @@ if [ ! -f /etc/knishio/.env ]; then
 {{ENV_CONTENT}}
 ENVEOF
   sed -i "s|__KNISHIO_DB_PASS__|${DBPASS}|" /etc/knishio/.env
-  chown knishio:knishio /etc/knishio/.env && chmod 600 /etc/knishio/.env
+  chown root:knishio /etc/knishio/.env && chmod 640 /etc/knishio/.env
 else
-  echo "/etc/knishio/.env already present — preserving"
+  echo "/etc/knishio/.env already present — preserving (owner root:knishio, mode 640)"
+  chown root:knishio /etc/knishio/.env && chmod 640 /etc/knishio/.env
 fi
 # F-11: dotenvy also loads a stray .env from the CWD (/var/lib/knishio)
 [ ! -e /var/lib/knishio/.env ] || { echo "FATAL: stray /var/lib/knishio/.env"; exit 1; }
@@ -115,12 +145,17 @@ chmod 440 /etc/sudoers.d/knishio-deploy
 # non-0440 modes that fail a global `visudo -c`.
 visudo -cf /etc/sudoers.d/knishio-deploy
 
+# The probe now runs as knishio; a state file left by the earlier root-run probe must be
+# writable by it. -h: /var/lib/knishio is knishio-writable, so never follow a link here.
+[ -e /var/lib/knishio/health-monitor.state ] && chown -h knishio:knishio /var/lib/knishio/health-monitor.state || true
 echo "== Day-2 ops: readiness probe + backup-prune timers =="
 cat > /etc/systemd/system/knishio-health.service <<'EOF'
 [Unit]
 Description=KnishIO readiness probe (one-shot)
 [Service]
 Type=oneshot
+User=knishio
+Group=knishio
 Environment=URL=http://127.0.0.1:{{SERVER_PORT}}/readyz
 # STATE_DIR holds the consecutive-failure count. Each timer firing is a fresh process, so
 # without a persisted count FAIL_THRESHOLD cannot apply and every single blip alerts.
@@ -141,7 +176,7 @@ cat > /etc/systemd/system/knishio-backup-prune.service <<'EOF'
 Description=Prune KnishIO deploy-time pg_dump backups older than 14 days
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/find /var/lib/knishio/backups -name 'knishio-*.sql' -mtime +14 -delete
+ExecStart=/usr/bin/find /var/backups/knishio -name 'knishio-*.sql' -mtime +14 -delete
 EOF
 cat > /etc/systemd/system/knishio-backup-prune.timer <<'EOF'
 [Unit]

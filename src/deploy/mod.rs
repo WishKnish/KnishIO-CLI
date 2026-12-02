@@ -18,9 +18,13 @@ use crate::output;
 
 // ── Shared command grants ───────────────────────────────────────────
 //
-// SINGLE SOURCE for the sudoers file AND every ssh invocation. sudoers
-// matches commands by EXACT string (extra args = denied), so any drift
-// between what we grant and what we run breaks --execute.
+// SINGLE SOURCE for the sudoers file AND every ssh invocation. In sudoers,
+// a command listed WITHOUT arguments matches ANY arguments; listing explicit
+// arguments pins argv to that exact form (extra/other args = denied). Every
+// root-target grant below therefore pins its exact arguments so a compromised
+// deploy user cannot pass an arbitrary path or flag to upgrade.sh. The
+// postgres-target grants (psql, pg_dump) remain postgres-scoped so `knishio
+// cell`, `knishio audit`, and `knishio backup` continue to work without root.
 
 pub const SUDO_UPGRADE: &str = "/usr/local/bin/upgrade.sh";
 pub const SUDO_SYSTEMCTL_RESTART: &str = "/usr/bin/systemctl restart knishio-validator";
@@ -33,15 +37,31 @@ pub const SUDO_PSQL: &str = "/usr/bin/psql";
 /// because `pg_dump` is not reachable through `psql`.
 pub const SUDO_PG_DUMP: &str = "/usr/bin/pg_dump";
 
+/// Default release binary path produced by `knishio-deploy-build.sh` for `deploy_user`
+/// (`$HOME/.cargo-target/...`; home is `/root` for `root`, `/home/<user>` otherwise).
+pub fn pinned_build_binary(deploy_user: &str) -> String {
+    let home = if deploy_user == "root" { "/root".to_string() } else { format!("/home/{}", deploy_user) };
+    format!("{}/.cargo-target/knishio-validator/release/knishio-validator", home)
+}
+
 /// Render the sudoers drop-in for `deploy_user` from the shared consts.
+///
+/// All `ALL=(root)` entries pin their exact arguments (`PROD-009` H-1).
+/// `ALL=(postgres)` entries stay scoped to the `postgres` role (preserving
+/// `knishio cell`, `knishio audit`, and `knishio backup`).
 pub fn sudoers_content(deploy_user: &str) -> String {
+    let bin = pinned_build_binary(deploy_user);
     format!(
-        "{u} ALL=(root) NOPASSWD: {upgrade}\n\
+        "{u} ALL=(root) NOPASSWD: {upgrade} {bin}\n\
+         {u} ALL=(root) NOPASSWD: {upgrade} --rollback\n\
+         {u} ALL=(root) NOPASSWD: {upgrade} --skip-backup {bin}\n\
+         {u} ALL=(root) NOPASSWD: {upgrade} --check {bin}\n\
          {u} ALL=(root) NOPASSWD: {restart}, {status}\n\
          {u} ALL=(postgres) NOPASSWD: {psql}\n\
          {u} ALL=(postgres) NOPASSWD: {pg_dump}\n",
         u = deploy_user,
         upgrade = SUDO_UPGRADE,
+        bin = bin,
         restart = SUDO_SYSTEMCTL_RESTART,
         status = SUDO_SYSTEMCTL_STATUS,
         psql = SUDO_PSQL,
@@ -120,7 +140,7 @@ pub async fn env(out_dir: &Path, behind_proxy: bool, cors: &str, port: u16) -> R
     let content = env_content(&EnvOpts { behind_proxy, cors, port })?;
     write_artifact(out_dir, "knishio.env", &content, false)?;
     output::info(
-        "Review, then install on the server as /etc/knishio/.env (mode 600, owner knishio). \
+        "Review, then install on the server as /etc/knishio/.env (mode 640, owner root:knishio). \
          The __KNISHIO_DB_PASS__ slot is filled by the bootstrap script, which generates \
          the DB password on-server.",
     );
@@ -284,13 +304,46 @@ mod tests {
     #[test]
     fn sudoers_lines_match_shared_consts() {
         let s = sudoers_content("forge");
-        assert!(s.contains(SUDO_UPGRADE));
+        let bin = pinned_build_binary("forge");
+        assert!(s.contains(&format!("{} {}", SUDO_UPGRADE, bin)));
+        assert!(s.contains(&format!("{} --rollback", SUDO_UPGRADE)));
+        assert!(s.contains(&format!("{} --skip-backup {}", SUDO_UPGRADE, bin)));
+        assert!(s.contains(&format!("{} --check {}", SUDO_UPGRADE, bin)));
         assert!(s.contains(SUDO_SYSTEMCTL_RESTART));
         assert!(s.contains(SUDO_SYSTEMCTL_STATUS));
         assert!(s.contains(SUDO_PSQL));
         // CLI-8: bare-metal `knishio backup` needs pg_dump as postgres.
         assert!(s.contains(SUDO_PG_DUMP), "pg_dump grant missing — bare-metal backup will fail");
         assert!(s.lines().all(|l| l.starts_with("forge ")));
+    }
+
+    #[test]
+    fn pinned_build_binary_uses_the_deploy_users_home() {
+        assert_eq!(
+            pinned_build_binary("forge"),
+            "/home/forge/.cargo-target/knishio-validator/release/knishio-validator"
+        );
+        assert_eq!(
+            pinned_build_binary("root"),
+            "/root/.cargo-target/knishio-validator/release/knishio-validator"
+        );
+    }
+
+    #[test]
+    fn sudoers_root_entries_all_pin_arguments() {
+        let s = sudoers_content("forge");
+        for line in s.lines() {
+            if let Some(rest) = line.split("ALL=(root) NOPASSWD:").nth(1) {
+                for cmd in rest.split(',') {
+                    let cmd = cmd.trim();
+                    assert!(
+                        cmd.contains(' '),
+                        "PROD-009 H-1: root sudoers entry must pin explicit arguments, got bare: {}",
+                        cmd
+                    );
+                }
+            }
+        }
     }
 
     #[test]
