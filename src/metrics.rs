@@ -17,18 +17,16 @@ use crate::config::Config;
 
 /// Entry point for `knishio metrics`.
 pub async fn metrics(cfg: &Config, filter: Option<&str>, raw: bool) -> Result<()> {
-    let url = format!(
-        "{}/metrics",
-        cfg.validator.url.trim_end_matches('/')
-    );
-
-    let client = build_client(cfg.validator.insecure_tls)?;
-    let resp = client.get(&url).send().await.map_err(friendly_net_error)?;
+    let resp = crate::http::ops_get(&cfg.validator, "/metrics", crate::http::SHORT_TIMEOUT).await?;
     let http_status = resp.status().as_u16();
     let body = resp.text().await.unwrap_or_default();
 
     if http_status != 200 {
-        anyhow::bail!("/metrics returned HTTP {}: {}", http_status, body);
+        anyhow::bail!(
+            "{}: {}",
+            crate::http::ops_status_hint(http_status, "/metrics"),
+            body.trim()
+        );
     }
 
     if raw {
@@ -36,7 +34,7 @@ pub async fn metrics(cfg: &Config, filter: Option<&str>, raw: bool) -> Result<()
         return Ok(());
     }
 
-    render(&body, filter, &cfg.validator.url);
+    render(&body, filter, cfg.validator.ops_base_url());
     Ok(())
 }
 
@@ -244,29 +242,5 @@ fn format_value(v: f64) -> String {
         format!("{}", v as i64)
     } else {
         format!("{}", v)
-    }
-}
-
-// ── HTTP plumbing (mirrors health.rs TLS-bypass pattern) ────────────
-
-fn build_client(insecure_tls: bool) -> Result<reqwest::Client> {
-    crate::http::client(insecure_tls, crate::http::DEFAULT_TIMEOUT)
-}
-
-fn friendly_net_error(e: reqwest::Error) -> anyhow::Error {
-    let err_str = format!("{:?}", e).to_lowercase();
-    if err_str.contains("certificate")
-        || err_str.contains("ssl")
-        || err_str.contains("tls")
-        || err_str.contains("verify")
-        || err_str.contains("handshake")
-    {
-        anyhow::anyhow!(
-            "TLS certificate error: {}\n\
-             Hint: pass --insecure, set insecure_tls = true in knishio.toml, or export KNISHIO_INSECURE_TLS=true for self-signed certs",
-            e
-        )
-    } else {
-        anyhow::anyhow!("Connection failed: {} — is the validator running?", e)
     }
 }

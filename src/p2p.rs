@@ -45,15 +45,17 @@ struct PeerSummary {
 }
 
 pub async fn status(config: &Config) -> Result<()> {
-    let url = format!("{}/p2p/status", config.validator.url);
-    let client = http_client(config.validator.insecure_tls)?;
-    let body: P2pStatusBody = client
-        .get(&url)
-        .send()
-        .await
-        .context("Failed to GET /p2p/status — is the validator running?")?
-        .error_for_status()
-        .context("/p2p/status returned a non-success status")?
+    let resp = crate::http::ops_get(&config.validator, "/p2p/status", crate::http::SHORT_TIMEOUT).await?;
+    let http_status = resp.status().as_u16();
+    if http_status != 200 {
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!(
+            "{}: {}",
+            crate::http::ops_status_hint(http_status, "/p2p/status"),
+            body.trim()
+        );
+    }
+    let body: P2pStatusBody = resp
         .json()
         .await
         .context("/p2p/status response was not valid JSON")?;
@@ -124,10 +126,6 @@ pub async fn status(config: &Config) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn http_client(insecure_tls: bool) -> Result<reqwest::Client> {
-    crate::http::client(insecure_tls, crate::http::SHORT_TIMEOUT)
 }
 
 fn unix_now() -> i64 {

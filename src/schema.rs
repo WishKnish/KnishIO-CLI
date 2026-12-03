@@ -39,15 +39,13 @@ pub async fn export(config: &Config, format: &str, output_path: Option<PathBuf>)
 }
 
 async fn fetch_sdl(config: &Config) -> Result<String> {
-    let url = format!("{}/schema", config.validator.url);
-    http_client(config.validator.insecure_tls)?
-        .get(&url)
-        .send()
-        .await
-        .context("Failed to GET /schema — is the validator running?")?
-        .error_for_status()
-        .context("/schema returned a non-success status")?
-        .text()
+    let resp = crate::http::ops_get(&config.validator, "/schema", crate::http::DEFAULT_TIMEOUT).await?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!("{}: {}", crate::http::ops_status_hint(status, "/schema"), body.trim());
+    }
+    resp.text()
         .await
         .context("/schema response was not text")
 }

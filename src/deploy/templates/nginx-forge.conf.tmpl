@@ -63,8 +63,16 @@ server {
         proxy_send_timeout 3600s;
     }
 
+    # Block all 8 operational endpoints at the public edge (poll locally on
+    # OPS_BIND_ADDR=127.0.0.1:9090). /healthz and /readyz stay proxied below.
     location = /metrics { return 404; }
     location = /config  { return 404; }
+    location = /db-check       { return 404; }
+    location = /p2p/status     { return 404; }
+    location = /osmosis/status { return 404; }
+    location = /ai/status      { return 404; }
+    location = /schema         { return 404; }
+    location = /health         { return 404; }
 
     location / {
         proxy_pass http://127.0.0.1:{{UPSTREAM_PORT}};

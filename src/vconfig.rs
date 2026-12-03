@@ -13,20 +13,14 @@ use serde_json::Value;
 use crate::config::Config;
 use crate::output;
 
-fn http_client(insecure_tls: bool) -> Result<reqwest::Client> {
-    crate::http::client(insecure_tls, crate::http::SHORT_TIMEOUT)
-}
-
 async fn fetch_config(config: &Config) -> Result<Value> {
-    let url = format!("{}/config", config.validator.url);
-    http_client(config.validator.insecure_tls)?
-        .get(&url)
-        .send()
-        .await
-        .context("Failed to GET /config — is the validator running?")?
-        .error_for_status()
-        .context("/config returned a non-success status")?
-        .json()
+    let resp = crate::http::ops_get(&config.validator, "/config", crate::http::SHORT_TIMEOUT).await?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!("{}: {}", crate::http::ops_status_hint(status, "/config"), body.trim());
+    }
+    resp.json()
         .await
         .context("/config response was not valid JSON")
 }
@@ -103,16 +97,14 @@ pub async fn reconciliation_status(config: &Config) -> Result<()> {
 }
 
 async fn fetch_metrics(config: &Config) -> Result<String> {
-    let url = format!("{}/metrics", config.validator.url);
-    let body = http_client(config.validator.insecure_tls)?
-        .get(&url)
-        .send()
+    let resp = crate::http::ops_get(&config.validator, "/metrics", crate::http::SHORT_TIMEOUT).await?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        anyhow::bail!("{}", crate::http::ops_status_hint(status, "/metrics"));
+    }
+    resp.text()
         .await
-        .context("Failed to GET /metrics")?
-        .text()
-        .await
-        .context("/metrics response was not text")?;
-    Ok(body)
+        .context("/metrics response was not text")
 }
 
 /// Scrape an unlabelled Prometheus counter (`name <value>`) from the text body.

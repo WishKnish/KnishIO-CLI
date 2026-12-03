@@ -178,10 +178,30 @@ fn env_artifact_variants() {
         .success());
     let e = std::fs::read_to_string(dir.join("knishio.env")).unwrap();
     assert!(e.contains("SERVER_HOST=127.0.0.1"));
+    assert!(e.contains("OPS_BIND_ADDR=127.0.0.1:9090"));
+    assert!(e.contains("CORS_ALLOW_ANY_ORIGIN=true"));
     assert!(e.contains("TRUSTED_PROXY_IPS=127.0.0.1"));
     assert!(e.contains("KNISHIO_ENV=production"));
     assert!(e.contains("JWT_SECRET_FILE="));
     assert!(e.contains("VALIDATOR_KEM_SECRET_FILE="));
+
+    // Explicit origin without wildcard keeps CORS_ALLOW_ANY_ORIGIN commented out.
+    let dir2 = tmpdir("env-explicit-cors");
+    assert!(knishio()
+        .args([
+            "deploy", "env",
+            "--cors", "https://app.example.com",
+            "--ops-bind", "0.0.0.0:9090",
+            "--output", dir2.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let e2 = std::fs::read_to_string(dir2.join("knishio.env")).unwrap();
+    assert!(e2.contains("OPS_BIND_ADDR=0.0.0.0:9090"));
+    assert!(e2.contains("CORS_ORIGINS=https://app.example.com"));
+    assert!(e2.contains("# CORS_ALLOW_ANY_ORIGIN=false"));
 }
 
 #[test]
@@ -212,6 +232,12 @@ fn edge_artifacts_generic_and_forge() {
         assert!(conf.contains("Strict-Transport-Security"));
         assert!(conf.contains("location = /metrics { return 404; }"));
         assert!(conf.contains("location = /config  { return 404; }"));
+        assert!(conf.contains("location = /db-check       { return 404; }"));
+        assert!(conf.contains("location = /p2p/status     { return 404; }"));
+        assert!(conf.contains("location = /osmosis/status { return 404; }"));
+        assert!(conf.contains("location = /ai/status      { return 404; }"));
+        assert!(conf.contains("location = /schema         { return 404; }"));
+        assert!(conf.contains("location = /health         { return 404; }"));
         assert!(conf.contains("proxy_set_header X-Forwarded-For"));
         assert!(conf.contains("map $http_upgrade $connection_upgrade"));
     }

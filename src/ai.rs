@@ -88,15 +88,16 @@ struct CacheStatus {
 
 /// `knishio ai status` — fetch `/ai/status` and pretty-print.
 pub async fn status(cfg: &Config) -> Result<()> {
-    let url = format!("{}/ai/status", cfg.validator.url.trim_end_matches('/'));
-
-    let client = build_client(cfg.validator.insecure_tls)?;
-    let resp = client.get(&url).send().await.map_err(friendly_net_error)?;
+    let resp = crate::http::ops_get(&cfg.validator, "/ai/status", crate::http::DEFAULT_TIMEOUT).await?;
     let http_status = resp.status().as_u16();
     let body = resp.text().await.unwrap_or_default();
 
     if http_status != 200 {
-        anyhow::bail!("/ai/status returned HTTP {}: {}", http_status, body);
+        anyhow::bail!(
+            "{}: {}",
+            crate::http::ops_status_hint(http_status, "/ai/status"),
+            body.trim()
+        );
     }
 
     let parsed: AiStatusResponse = serde_json::from_str(&body)
@@ -105,9 +106,9 @@ pub async fn status(cfg: &Config) -> Result<()> {
     // R24 B: surface R20 Phase A nudge counters from the /metrics endpoint.
     // Best-effort: if /metrics fails or doesn't expose the counters yet, we
     // simply skip the section. Doesn't fail the overall status command.
-    let nudges = fetch_nudge_metrics(&client, &cfg.validator.url).await;
+    let nudges = fetch_nudge_metrics(&cfg.validator).await;
 
-    render(&parsed, &cfg.validator.url, &nudges);
+    render(&parsed, cfg.validator.ops_base_url(), &nudges);
     Ok(())
 }
 
@@ -130,9 +131,8 @@ struct NudgeMetrics {
     fast_drain_wakes: Option<u64>,
 }
 
-async fn fetch_nudge_metrics(client: &reqwest::Client, base_url: &str) -> NudgeMetrics {
-    let url = format!("{}/metrics", base_url.trim_end_matches('/'));
-    let body = match client.get(&url).send().await {
+async fn fetch_nudge_metrics(cfg: &crate::config::ValidatorConfig) -> NudgeMetrics {
+    let body = match crate::http::ops_get(cfg, "/metrics", crate::http::SHORT_TIMEOUT).await {
         Ok(resp) if resp.status().is_success() => resp.text().await.unwrap_or_default(),
         _ => return NudgeMetrics::default(),
     };
@@ -319,27 +319,6 @@ fn row_info(label: &str, value: &str) {
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────
-
-fn build_client(insecure_tls: bool) -> Result<reqwest::Client> {
-    crate::http::client(insecure_tls, crate::http::DEFAULT_TIMEOUT)
-}
-
-fn friendly_net_error(e: reqwest::Error) -> anyhow::Error {
-    let s = format!("{:?}", e).to_lowercase();
-    if s.contains("certificate") || s.contains("tls") || s.contains("handshake") {
-        anyhow::anyhow!(
-            "TLS error hitting /ai/status: {}\n\
-             Hint: pass --insecure, set insecure_tls = true in knishio.toml, or export KNISHIO_INSECURE_TLS=true \
-             for self-signed dev certs",
-            e
-        )
-    } else {
-        anyhow::anyhow!(
-            "Failed to reach /ai/status: {} — is the validator running? (try: knishio ready)",
-            e
-        )
-    }
-}
 
 /// Simple thousands-separator for i64 values up to a billion-ish.
 fn fmt_int(n: i64) -> String {

@@ -122,6 +122,17 @@ struct Cli {
     #[arg(long, global = true)]
     url: Option<String>,
 
+    /// Dedicated operational-plane URL when the validator isolates the 8 ops
+    /// endpoints via OPS_BIND_ADDR (e.g. http://127.0.0.1:9090). Precedence:
+    /// this flag > KNISHIO_OPS_URL env > [validator] ops_url in knishio.toml > --url.
+    #[arg(long, global = true)]
+    ops_url: Option<String>,
+
+    /// Static bearer token for operational endpoints (OPS_BEARER_TOKEN).
+    /// Precedence: this flag > KNISHIO_OPS_TOKEN env. Never stored in knishio.toml.
+    #[arg(long, global = true)]
+    ops_token: Option<String>,
+
     /// Skip confirmation prompts for mutating commands aimed at non-local
     /// targets. Non-interactive sessions REQUIRE this to run such commands.
     #[arg(long, global = true)]
@@ -524,9 +535,15 @@ enum DeployCommands {
         /// CORS_ORIGINS value ("*" or comma-separated origins).
         #[arg(long, default_value = "*")]
         cors: String,
+        /// Explicitly set CORS_ALLOW_ANY_ORIGIN=true (auto-enabled when --cors contains "*").
+        #[arg(long)]
+        cors_allow_any_origin: bool,
         /// Validator port.
         #[arg(long, default_value_t = 8080)]
         port: u16,
+        /// Dedicated operational-plane bind address (OPS_BIND_ADDR).
+        #[arg(long, default_value = "127.0.0.1:9090")]
+        ops_bind: String,
         /// Command run when the readiness probe fails FAIL_THRESHOLD times in a row;
         /// receives the message as $1 (a pager, webhook poster, etc.). Without it the
         /// monitor detects outages and notifies nobody.
@@ -548,8 +565,14 @@ enum DeployCommands {
         behind_proxy: bool,
         #[arg(long, default_value = "*")]
         cors: String,
+        /// Explicitly set CORS_ALLOW_ANY_ORIGIN=true (auto-enabled when --cors contains "*").
+        #[arg(long)]
+        cors_allow_any_origin: bool,
         #[arg(long, default_value_t = 8080)]
         port: u16,
+        /// Dedicated operational-plane bind address (OPS_BIND_ADDR).
+        #[arg(long, default_value = "127.0.0.1:9090")]
+        ops_bind: String,
         #[arg(long, default_value = "deploy-artifacts")]
         output: PathBuf,
     },
@@ -1200,6 +1223,8 @@ fn resolve_bench_endpoint(
 enum BannerKind {
     /// Effects land on the validator HTTP API at `cfg.validator.url`.
     Http,
+    /// Effects land on the validator operational plane (`cfg.validator.ops_base_url()`).
+    Ops,
     /// Effects land in the LOCAL postgres container via `docker exec psql`.
     DockerPsql,
     /// Effects land on the LOCAL docker compose stack.
@@ -1210,20 +1235,26 @@ enum BannerKind {
 
 fn banner_kind(cmd: &Commands) -> BannerKind {
     match cmd {
-        // HTTP API consumers.
+        // Operational-plane HTTP consumers (honors --ops-url / KNISHIO_OPS_URL).
         Commands::Ai { .. }
-        | Commands::Embed { .. }
         | Commands::P2p { .. }
         | Commands::Osmosis { .. }
         | Commands::Config { .. }
         | Commands::RateLimit { .. }
         | Commands::Reconciliation { .. }
-        | Commands::Schema { .. }
-        | Commands::Health { .. }
-        | Commands::Ready
-        | Commands::Full
         | Commands::Db
         | Commands::Metrics { .. }
+        | Commands::Health { full: true } => BannerKind::Ops,
+        Commands::Schema {
+            command: SchemaCommands::Export { format, .. },
+        } if format.eq_ignore_ascii_case("sdl") => BannerKind::Ops,
+
+        // Data-plane HTTP API consumers.
+        Commands::Embed { .. }
+        | Commands::Schema { .. }
+        | Commands::Health { full: false }
+        | Commands::Ready
+        | Commands::Full
         | Commands::Watch { .. }
         | Commands::Verify { .. } => BannerKind::Http,
 
@@ -1273,6 +1304,7 @@ async fn main() -> Result<()> {
     // Load config: file -> env vars -> CLI flags
     let mut cfg = config::Config::load(&cwd);
     cfg.apply_url_flag(cli.url.as_deref());
+    cfg.apply_ops_flags(cli.ops_url.as_deref(), cli.ops_token.as_deref());
     cfg.apply_profile_flag(cli.profile.as_deref())?;
 
     // `--insecure` is a per-invocation override of `[validator] insecure_tls`.
@@ -1291,6 +1323,7 @@ async fn main() -> Result<()> {
     // additionally confirm (or --yes).
     match banner_kind(&cli.command) {
         BannerKind::Http => target::banner_http(&cfg.validator.url, cfg.url_source),
+        BannerKind::Ops => target::banner_ops(&cfg),
         // Banner from the RESOLVED transport, never a parallel guess. This block used
         // to re-derive the string inline and hardcode `docker://…` for anything that
         // wasn't ssh — a second copy of the "local means docker" assumption that CLI-7
@@ -1725,7 +1758,7 @@ async fn main() -> Result<()> {
         // ── Health checks ───────────────────────────────────
         Commands::Health { full } => {
             if full {
-                health::health_full(&cfg.validator.url, cfg.validator.insecure_tls).await?;
+                health::health_full(&cfg.validator).await?;
             } else {
                 health::healthz(&cfg.validator.url, cfg.validator.insecure_tls).await?;
             }
@@ -1735,7 +1768,9 @@ async fn main() -> Result<()> {
                 user,
                 behind_proxy,
                 cors,
+                cors_allow_any_origin,
                 port,
+                ops_bind,
                 alert_cmd,
                 ping_url,
                 output,
@@ -1745,14 +1780,23 @@ async fn main() -> Result<()> {
                     &user,
                     behind_proxy,
                     &cors,
+                    cors_allow_any_origin,
                     port,
+                    &ops_bind,
                     alert_cmd.as_deref(),
                     ping_url.as_deref(),
                 )
                 .await?;
             }
-            DeployCommands::Env { behind_proxy, cors, port, output } => {
-                deploy::env(&output, behind_proxy, &cors, port).await?;
+            DeployCommands::Env {
+                behind_proxy,
+                cors,
+                cors_allow_any_origin,
+                port,
+                ops_bind,
+                output,
+            } => {
+                deploy::env(&output, behind_proxy, &cors, cors_allow_any_origin, port, &ops_bind).await?;
             }
             DeployCommands::Edge { domain, flavor, upstream_port, forge_server_id, output } => {
                 let domain = domain
@@ -1811,7 +1855,7 @@ async fn main() -> Result<()> {
             health::readyz(&cfg.validator.url, true, cfg.validator.insecure_tls).await?;
         }
         Commands::Db => {
-            health::db_check(&cfg.validator.url, cfg.validator.insecure_tls).await?;
+            health::db_check(&cfg.validator).await?;
         }
         Commands::Metrics { filter, raw } => {
             metrics::metrics(&cfg, filter.as_deref(), raw).await?;

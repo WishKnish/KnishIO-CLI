@@ -55,13 +55,20 @@ pub async fn healthz(base: &str, insecure_tls: bool) -> Result<()> {
 /// Richer health probe: hits `/health` (not `/healthz`) which includes
 /// DB connectivity + latency, cache stats, and the validator version.
 /// Used when `knishio health --full` is invoked.
-pub async fn health_full(base: &str, insecure_tls: bool) -> Result<()> {
-    let (status, body) = get_endpoint(base, "/health", insecure_tls).await?;
+pub async fn health_full(cfg: &crate::config::ValidatorConfig) -> Result<()> {
+    let resp = crate::http::ops_get(cfg, "/health", crate::http::DEFAULT_TIMEOUT).await?;
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
 
     if status != 200 {
-        output::error(&format!("Unhealthy — HTTP {} : {}", status, body));
+        output::error(&format!(
+            "Unhealthy — {} : {}",
+            crate::http::ops_status_hint(status, "/health"),
+            body.trim()
+        ));
         return Ok(());
     }
+    let base = cfg.ops_base_url();
 
     let json: Value = match serde_json::from_str(&body) {
         Ok(v) => v,
@@ -135,8 +142,17 @@ pub async fn readyz(base: &str, full: bool, insecure_tls: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn db_check(base: &str, insecure_tls: bool) -> Result<()> {
-    let (_status, body) = get_endpoint(base, "/db-check", insecure_tls).await?;
+pub async fn db_check(cfg: &crate::config::ValidatorConfig) -> Result<()> {
+    let resp = crate::http::ops_get(cfg, "/db-check", crate::http::DEFAULT_TIMEOUT).await?;
+    let status = resp.status().as_u16();
+    let body = resp.text().await.unwrap_or_default();
+    if status != 200 {
+        anyhow::bail!(
+            "{}: {}",
+            crate::http::ops_status_hint(status, "/db-check"),
+            body.trim()
+        );
+    }
 
     if let Ok(json) = serde_json::from_str::<Value>(&body) {
         let is_consistent = json

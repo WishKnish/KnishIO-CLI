@@ -36,6 +36,39 @@ pub fn client_no_redirect(insecure_tls: bool, timeout: Duration) -> Result<reqwe
     builder.build().context("Failed to build HTTP client")
 }
 
+/// Send an HTTP GET to one of the 8 operational endpoints (`/metrics`, `/config`,
+/// `/db-check`, `/p2p/status`, `/osmosis/status`, `/ai/status`, `/schema`, `/health`)
+/// using `cfg.ops_base_url()` and attaching `Authorization: Bearer <ops_token>` ONLY
+/// when `cfg.ops_token` is configured.
+pub async fn ops_get(
+    cfg: &crate::config::ValidatorConfig,
+    path: &str,
+    timeout: Duration,
+) -> Result<reqwest::Response> {
+    let url = format!("{}{}", cfg.ops_base_url(), path);
+    let c = client(cfg.insecure_tls, timeout)?;
+    let mut req = c.get(&url);
+    if let Some(tok) = cfg.ops_token.as_deref().filter(|s| !s.trim().is_empty()) {
+        req = req.bearer_auth(tok);
+    }
+    req.send()
+        .await
+        .with_context(|| format!("Failed to GET {path} from {} — is the validator ops listener reachable?", cfg.ops_base_url()))
+}
+
+/// Actionable operator hint when an operational endpoint returns 401/403/404.
+pub fn ops_status_hint(status: u16, path: &str) -> String {
+    match status {
+        401 | 403 => format!(
+            "{path} returned HTTP {status} — operational endpoint requires bearer auth; pass --ops-token / KNISHIO_OPS_TOKEN (or target OPS_BIND_ADDR via --ops-url / KNISHIO_OPS_URL)"
+        ),
+        404 => format!(
+            "{path} returned HTTP 404 — operational endpoints are likely isolated on OPS_BIND_ADDR (or blocked at the edge); pass --ops-url / KNISHIO_OPS_URL (e.g. http://127.0.0.1:9090)"
+        ),
+        _ => format!("{path} returned HTTP {status}"),
+    }
+}
+
 /// Poll `{base_url}/readyz` until it returns HTTP 200 or `timeout` elapses.
 /// Returns `true` on ready. The validator returns 503 while migrations are
 /// pending, so a plain success-status check is the correct readiness gate.

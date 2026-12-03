@@ -119,7 +119,7 @@ pub async fn restore(
     if !skip_verify {
         output::info("Verifying database consistency...");
         println!();
-        crate::health::db_check(&cfg.validator.url, cfg.validator.insecure_tls).await?;
+        crate::health::db_check(&cfg.validator).await?;
     }
 
     Ok(())

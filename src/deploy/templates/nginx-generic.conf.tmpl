@@ -77,10 +77,18 @@ server {
         proxy_send_timeout 3600s;
     }
 
-    # Operational internals — keep off the public edge (poll them locally on
-    # the SERVER_PORT loopback, or allow-list a monitoring IP instead of 404).
+    # Operational internals — keep all 8 ops endpoints off the public edge
+    # (poll them locally on OPS_BIND_ADDR=127.0.0.1:9090, or allow-list a
+    # monitoring IP + OPS_BEARER_TOKEN instead of 404). /healthz and /readyz
+    # remain proxied below for public liveness/readiness probes.
     location = /metrics { return 404; }
     location = /config  { return 404; }
+    location = /db-check       { return 404; }
+    location = /p2p/status     { return 404; }
+    location = /osmosis/status { return 404; }
+    location = /ai/status      { return 404; }
+    location = /schema         { return 404; }
+    location = /health         { return 404; }
 
     # Everything else: /graphql (POST + playground), /healthz, /readyz,
     # /health, /dag, /docs, /schema.

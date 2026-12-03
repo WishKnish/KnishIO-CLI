@@ -27,6 +27,9 @@ pub struct Config {
     /// file format.
     #[serde(skip)]
     pub url_source: crate::target::UrlSource,
+    /// Provenance of `validator.ops_url` when set.
+    #[serde(skip)]
+    pub ops_url_source: crate::target::UrlSource,
 }
 
 /// `[deploy]` — defaults for remote-deployment commands. All optional; flags
@@ -45,11 +48,44 @@ pub struct DeployConfig {
     pub staging_dir: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct ValidatorConfig {
     pub url: String,
+    /// Optional dedicated operational-plane base URL (when the validator runs
+    /// with `OPS_BIND_ADDR`, e.g. `http://127.0.0.1:9090`). Falls back to `url`
+    /// when unset. Set via `[validator] ops_url`, `KNISHIO_OPS_URL`, or `--ops-url`.
+    pub ops_url: Option<String>,
+    /// Optional bearer token for operational endpoints (`OPS_BEARER_TOKEN`).
+    /// Never serialized or read from `knishio.toml`; set via `KNISHIO_OPS_TOKEN`
+    /// or `--ops-token`.
+    #[serde(skip)]
+    pub ops_token: Option<String>,
     pub insecure_tls: bool,
+}
+
+impl std::fmt::Debug for ValidatorConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ValidatorConfig")
+            .field("url", &self.url)
+            .field("ops_url", &self.ops_url)
+            .field("ops_token", &self.ops_token.as_ref().map(|_| "<redacted>"))
+            .field("insecure_tls", &self.insecure_tls)
+            .finish()
+    }
+}
+
+impl ValidatorConfig {
+    /// Effective base URL for the 8 operational endpoints (`/metrics`, `/config`,
+    /// `/db-check`, `/p2p/status`, `/osmosis/status`, `/ai/status`, `/schema`, `/health`),
+    /// stripped of any trailing slash. Falls back to `self.url` when `ops_url` is unset.
+    pub fn ops_base_url(&self) -> &str {
+        self.ops_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.url)
+            .trim_end_matches('/')
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -129,6 +165,7 @@ impl Default for Config {
             default_accel: None,
             deploy: DeployConfig::default(),
             url_source: crate::target::UrlSource::Default,
+            ops_url_source: crate::target::UrlSource::Default,
         }
     }
 }
@@ -137,6 +174,8 @@ impl Default for ValidatorConfig {
     fn default() -> Self {
         Self {
             url: "https://localhost:8080".into(),
+            ops_url: None,
+            ops_token: None,
             insecure_tls: false,
         }
     }
@@ -227,6 +266,9 @@ impl Config {
                     if cfg.validator.url != crate::target::DEFAULT_URL {
                         cfg.url_source = crate::target::UrlSource::ConfigFile;
                     }
+                    if cfg.validator.ops_url.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                        cfg.ops_url_source = crate::target::UrlSource::ConfigFile;
+                    }
                     cfg
                 }
                 Err(e) => {
@@ -257,6 +299,17 @@ impl Config {
         if let Ok(val) = std::env::var("KNISHIO_URL") {
             self.validator.url = val;
             self.url_source = crate::target::UrlSource::Env;
+        }
+        if let Ok(val) = std::env::var("KNISHIO_OPS_URL") {
+            if !val.trim().is_empty() {
+                self.validator.ops_url = Some(val);
+                self.ops_url_source = crate::target::UrlSource::Env;
+            }
+        }
+        if let Ok(val) = std::env::var("KNISHIO_OPS_TOKEN") {
+            if !val.trim().is_empty() {
+                self.validator.ops_token = Some(val);
+            }
         }
         if let Ok(val) = std::env::var("KNISHIO_PG_CONTAINER") {
             self.docker.postgres_container = val;
@@ -295,6 +348,17 @@ impl Config {
         if let Some(url) = flag {
             self.validator.url = url.to_string();
             self.url_source = crate::target::UrlSource::Flag;
+        }
+    }
+
+    /// Apply explicit `--ops-url` and `--ops-token` flags (highest precedence).
+    pub fn apply_ops_flags(&mut self, ops_url: Option<&str>, ops_token: Option<&str>) {
+        if let Some(url) = ops_url.filter(|s| !s.trim().is_empty()) {
+            self.validator.ops_url = Some(url.to_string());
+            self.ops_url_source = crate::target::UrlSource::Flag;
+        }
+        if let Some(tok) = ops_token.filter(|s| !s.trim().is_empty()) {
+            self.validator.ops_token = Some(tok.to_string());
         }
     }
 
@@ -409,5 +473,32 @@ mod tests {
         assert_eq!(DbTransport::parse("DIRECT"), Some(DbTransport::Direct));
         assert_eq!(DbTransport::parse("auto"), Some(DbTransport::Auto));
         assert_eq!(DbTransport::parse("ssh"), None);
+    }
+
+    #[test]
+    fn ops_url_fallback_and_token_redaction() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.validator.ops_base_url(), "https://localhost:8080");
+
+        cfg.apply_ops_flags(Some("http://127.0.0.1:9090/"), Some("super-secret-ops-token-1234567890"));
+        assert_eq!(cfg.validator.ops_base_url(), "http://127.0.0.1:9090");
+        assert_eq!(cfg.ops_url_source, crate::target::UrlSource::Flag);
+
+        let dbg = format!("{:?}", cfg.validator);
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("super-secret-ops-token"));
+
+        // ops_token is skipped during TOML deserialization so tokens never live in knishio.toml
+        let parsed: Config = toml::from_str(
+            r#"
+            [validator]
+            url = "https://testnet.knish.io"
+            ops_url = "http://127.0.0.1:9090"
+            ops_token = "should-be-ignored"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(parsed.validator.ops_base_url(), "http://127.0.0.1:9090");
+        assert!(parsed.validator.ops_token.is_none());
     }
 }

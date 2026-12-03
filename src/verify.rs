@@ -319,16 +319,28 @@ pub async fn run(
     })
     .await);
 
-    // 3. /health dashboard + version capture
+    // 3. /health dashboard + version capture (ops endpoint: uses --ops-url /
+    //    --ops-token when set; skips cleanly on an edge profile when ops is
+    //    isolated and no --ops-url was supplied).
+    let has_dedicated_ops = cfg
+        .validator
+        .ops_url
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     checks.push(timed("health", || async {
-        let resp = client.get(format!("{}/health", base)).send().await?;
+        let resp = crate::http::ops_get(&cfg.validator, "/health", CHECK_TIMEOUT).await?;
         let status = resp.status().as_u16();
         let body: Value = resp.json().await.unwrap_or(Value::Null);
         let version = body["version"].as_str().unwrap_or("?").to_string();
         Ok(if status == 200 {
             (CheckStatus::Pass, format!("version {}", version))
+        } else if profile == EdgeProfile::Edge && !has_dedicated_ops && status == 404 {
+            (
+                CheckStatus::Skipped,
+                "isolated on ops plane (pass --ops-url to verify /health directly)".into(),
+            )
         } else {
-            (CheckStatus::Fail, format!("HTTP {}", status))
+            (CheckStatus::Fail, crate::http::ops_status_hint(status, "/health"))
         })
     })
     .await);
@@ -465,8 +477,17 @@ pub async fn run(
         checks.push(edge_skip("http-redirect"));
     }
 
-    // 10+11. Operational internals blocked at the edge.
-    for (name, path) in [("metrics-blocked", "/metrics"), ("config-blocked", "/config")] {
+    // 10–17. All 8 operational internals blocked at the public edge (PROD-005).
+    for (name, path) in [
+        ("metrics-blocked", "/metrics"),
+        ("config-blocked", "/config"),
+        ("db-check-blocked", "/db-check"),
+        ("p2p-status-blocked", "/p2p/status"),
+        ("osmosis-status-blocked", "/osmosis/status"),
+        ("ai-status-blocked", "/ai/status"),
+        ("schema-blocked", "/schema"),
+        ("health-blocked", "/health"),
+    ] {
         if profile == EdgeProfile::Edge {
             checks.push(
                 timed(name, || async {
@@ -693,8 +714,19 @@ mod tests {
 
     #[test]
     fn blocked_semantics() {
-        assert_eq!(eval_blocked("/metrics", 404).0, CheckStatus::Pass);
-        assert_eq!(eval_blocked("/metrics", 403).0, CheckStatus::Pass);
-        assert_eq!(eval_blocked("/metrics", 200).0, CheckStatus::Fail);
+        for path in [
+            "/metrics",
+            "/config",
+            "/db-check",
+            "/p2p/status",
+            "/osmosis/status",
+            "/ai/status",
+            "/schema",
+            "/health",
+        ] {
+            assert_eq!(eval_blocked(path, 404).0, CheckStatus::Pass);
+            assert_eq!(eval_blocked(path, 403).0, CheckStatus::Pass);
+            assert_eq!(eval_blocked(path, 200).0, CheckStatus::Fail);
+        }
     }
 }

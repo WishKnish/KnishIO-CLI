@@ -24,7 +24,7 @@ pub async fn update(
     env: &[(&str, &str)],
 ) -> Result<()> {
     // 1. Capture current version before update
-    let version_before = get_version(&cfg.validator.url, cfg.validator.insecure_tls).await;
+    let version_before = get_version(&cfg.validator).await;
 
     if build_from_source {
         // Source-based update: rebuild images
@@ -45,7 +45,7 @@ pub async fn update(
     let healthy = wait_for_ready(&cfg.validator.url, cfg.validator.insecure_tls).await;
 
     if healthy {
-        let version_after = get_version(&cfg.validator.url, cfg.validator.insecure_tls).await;
+        let version_after = get_version(&cfg.validator).await;
 
         output::success("Update complete — validator is healthy");
         if let Some(before) = &version_before {
@@ -98,12 +98,15 @@ async fn wait_for_ready(url: &str, insecure_tls: bool) -> bool {
     crate::http::wait_for_ready(url, insecure_tls, READYZ_TIMEOUT, READYZ_INTERVAL).await
 }
 
-/// Get the current version from /health endpoint.
-async fn get_version(url: &str, insecure_tls: bool) -> Option<String> {
-    let health_url = format!("{}/health", url.trim_end_matches('/'));
-
-    let client = crate::http::client(insecure_tls, crate::http::SHORT_TIMEOUT).ok()?;
-    let resp = client.get(&health_url).send().await.ok()?;
+/// Get the current version from /health (on the ops plane when configured),
+/// falling back gracefully to None if ops is isolated and --ops-url wasn't set.
+async fn get_version(cfg: &crate::config::ValidatorConfig) -> Option<String> {
+    let resp = crate::http::ops_get(cfg, "/health", crate::http::SHORT_TIMEOUT)
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
     let body: serde_json::Value = resp.json().await.ok()?;
     body.get("version")
         .and_then(|v| v.as_str())

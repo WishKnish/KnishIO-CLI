@@ -111,16 +111,29 @@ pub fn user_of(host: &str) -> &str {
 pub struct EnvOpts<'a> {
     pub behind_proxy: bool,
     pub cors: &'a str,
+    pub cors_allow_any_origin: bool,
     pub port: u16,
+    pub ops_bind: &'a str,
 }
 
 pub fn env_content(opts: &EnvOpts) -> Result<String> {
+    let allow_any = opts.cors_allow_any_origin
+        || opts.cors.split(',').any(|origin| origin.trim() == "*");
     render(
         include_str!("templates/env.production.tmpl"),
         &[
             ("SERVER_HOST", if opts.behind_proxy { "127.0.0.1" } else { "0.0.0.0" }),
             ("SERVER_PORT", &opts.port.to_string()),
+            ("OPS_BIND_ADDR", opts.ops_bind),
             ("CORS_ORIGINS", opts.cors),
+            (
+                "CORS_ALLOW_ANY_ORIGIN_LINE",
+                if allow_any {
+                    "CORS_ALLOW_ANY_ORIGIN=true"
+                } else {
+                    "# CORS_ALLOW_ANY_ORIGIN=false"
+                },
+            ),
             // TRUSTED_PROXY_IPS is MANDATORY behind a proxy: without it every
             // per-IP rate limit collapses into one global bucket (auth default
             // = 3 req/min for the entire internet). F-5.
@@ -136,8 +149,21 @@ pub fn env_content(opts: &EnvOpts) -> Result<String> {
     )
 }
 
-pub async fn env(out_dir: &Path, behind_proxy: bool, cors: &str, port: u16) -> Result<()> {
-    let content = env_content(&EnvOpts { behind_proxy, cors, port })?;
+pub async fn env(
+    out_dir: &Path,
+    behind_proxy: bool,
+    cors: &str,
+    cors_allow_any_origin: bool,
+    port: u16,
+    ops_bind: &str,
+) -> Result<()> {
+    let content = env_content(&EnvOpts {
+        behind_proxy,
+        cors,
+        cors_allow_any_origin,
+        port,
+        ops_bind,
+    })?;
     write_artifact(out_dir, "knishio.env", &content, false)?;
     output::info(
         "Review, then install on the server as /etc/knishio/.env (mode 640, owner root:knishio). \
@@ -174,11 +200,19 @@ pub async fn bootstrap(
     deploy_user: &str,
     behind_proxy: bool,
     cors: &str,
+    cors_allow_any_origin: bool,
     port: u16,
+    ops_bind: &str,
     alert_cmd: Option<&str>,
     ping_url: Option<&str>,
 ) -> Result<()> {
-    let env_body = env_content(&EnvOpts { behind_proxy, cors, port })?;
+    let env_body = env_content(&EnvOpts {
+        behind_proxy,
+        cors,
+        cors_allow_any_origin,
+        port,
+        ops_bind,
+    })?;
     // The env body nests inside the bootstrap heredoc; its __KNISHIO_DB_PASS__
     // sentinel is substituted by the script at run time (sed) with the
     // password generated on-server.
@@ -348,19 +382,42 @@ mod tests {
 
     #[test]
     fn env_behind_proxy_invariants() {
-        let e = env_content(&EnvOpts { behind_proxy: true, cors: "*", port: 8080 }).unwrap();
+        let e = env_content(&EnvOpts {
+            behind_proxy: true,
+            cors: "*",
+            cors_allow_any_origin: false,
+            port: 8080,
+            ops_bind: "127.0.0.1:9090",
+        })
+        .unwrap();
         assert!(e.contains("SERVER_HOST=127.0.0.1"));
+        assert!(e.contains("OPS_BIND_ADDR=127.0.0.1:9090"));
+        assert!(e.contains("CORS_ALLOW_ANY_ORIGIN=true"));
         assert!(e.contains("TRUSTED_PROXY_IPS=127.0.0.1"), "F-5: mandatory behind proxy");
         assert!(e.contains("VALIDATOR_KEM_SECRET_FILE="), "F-10");
         assert!(e.contains("KNISHIO_ENV=production"));
         assert!(!e.contains("base64"), "hex-only DB password (DSN parse bug)");
-        let open = env_content(&EnvOpts { behind_proxy: false, cors: "*", port: 8080 }).unwrap();
+        let open = env_content(&EnvOpts {
+            behind_proxy: false,
+            cors: "*",
+            cors_allow_any_origin: false,
+            port: 8080,
+            ops_bind: "127.0.0.1:9090",
+        })
+        .unwrap();
         assert!(open.contains("SERVER_HOST=0.0.0.0"));
     }
 
     #[test]
     fn bootstrap_hard_gates_present() {
-        let env_body = env_content(&EnvOpts { behind_proxy: true, cors: "*", port: 8080 }).unwrap();
+        let env_body = env_content(&EnvOpts {
+            behind_proxy: true,
+            cors: "*",
+            cors_allow_any_origin: false,
+            port: 8080,
+            ops_bind: "127.0.0.1:9090",
+        })
+        .unwrap();
         let s = render(
             include_str!("templates/bootstrap.sh.tmpl"),
             &[

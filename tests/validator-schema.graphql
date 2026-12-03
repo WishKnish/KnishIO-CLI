@@ -1689,7 +1689,7 @@ type QueryRoot {
 	"""
 	searchMetasSemantic(
 		"""
-		Pre-computed query embedding vector (1536 dimensions)
+		Pre-computed query embedding vector (1024 dimensions; must match active HNSW index)
 		"""
 		queryEmbedding: [Float!]!,
 		"""

@@ -69,6 +69,27 @@ pub fn banner_http(url: &str, source: UrlSource) {
     );
 }
 
+/// Print the target banner for an operational-plane command. Displays the
+/// dedicated `ops_url` when configured, or falls back to `validator.url`.
+pub fn banner_ops(cfg: &crate::config::Config) {
+    if let Some(ops_url) = cfg.validator.ops_url.as_deref().filter(|s| !s.trim().is_empty()) {
+        let src = match cfg.ops_url_source {
+            UrlSource::Flag => "--ops-url flag",
+            UrlSource::Env => "KNISHIO_OPS_URL env",
+            UrlSource::ConfigFile => "knishio.toml ops_url",
+            UrlSource::Default => "ops default",
+        };
+        eprintln!(
+            "{} {}  {}",
+            "→ TARGET (ops):".bold(),
+            ops_url.cyan().bold(),
+            format!("({})", src).dimmed()
+        );
+    } else {
+        banner_http(&cfg.validator.url, cfg.url_source);
+    }
+}
+
 /// Print the target banner for a non-HTTP transport (docker exec, compose,
 /// ssh). `transport` examples: `docker://knishio-postgres (docker exec psql)`,
 /// `docker compose (standalone)`, `ssh://forge@host (sudo -u postgres psql)`.
