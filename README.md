@@ -238,10 +238,11 @@ mutating command aimed at a non-local target asks for confirmation
 
 ## `knishio verify`
 
-Runs the deployment acceptance gauntlet against any validator URL — the same
-checks that accepted the first public testnet: liveness/readiness (migrations
-`applied == expected`), GraphQL, WebSocket on both `/graphql/ws` and `/ws`,
-unbuffered SSE, HSTS, http→https redirect, `/metrics` + `/config` blocked at
+Runs the deployment acceptance gauntlet against any validator URL — 19 baseline
+checks (20 with `--write-smoke`): liveness/readiness (migrations `applied == expected`),
+ops `/health` (via `--ops-url` / `--ops-token`, or skipped cleanly on an Edge profile
+when isolated/protected), GraphQL, WebSocket on both `/graphql/ws` and `/ws`,
+unbuffered SSE, HSTS, http→https redirect, all 8 operational endpoints blocked at
 the edge, rate-limit headers, TLS expiry. `--json` for CI, `--write-smoke` for
 a full signed write-path check.
 

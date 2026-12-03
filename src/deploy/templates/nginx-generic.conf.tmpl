@@ -2,12 +2,19 @@
 # nginx (TLS terminated at the edge). Companion to the runbook's
 # reverse-proxy section in BARE-METAL-DEPLOYMENT.md.
 #
-# Pair with these validator env settings (/etc/knishio/.env):
-#   SERVER_HOST=127.0.0.1          # bind loopback only — nginx is the sole edge
-#   TRUSTED_PROXY_IPS=127.0.0.1    # rate limiter derives client IP from
-#                                  # X-Forwarded-For; WITHOUT this, all public
-#                                  # traffic shares ONE rate-limit bucket
-#   TLS_ENABLED unset/false        # nginx owns TLS; binary stays plain HTTP
+# Pair with these validator env settings (/etc/knishio/.env).
+# Do NOT put inline `#` comments on dotenv value lines; keep comments on their own lines:
+#
+#   # Bind loopback only — nginx is the sole edge
+#   SERVER_HOST=127.0.0.1
+#   # Dedicated loopback listener for the 8 operational endpoints
+#   OPS_BIND_ADDR=127.0.0.1:9090
+#   # Rate limiter derives client IP from X-Forwarded-For (mandatory behind nginx)
+#   TRUSTED_PROXY_IPS=127.0.0.1
+#   # Explicit allowed browser origin(s) for production CORS
+#   CORS_ORIGINS=https://app.example.com
+#   # Leave TLS_ENABLED unset or false — nginx owns TLS
+#   TLS_ENABLED=false
 #
 # NOT covered here: certificate provisioning (certbot / your platform's
 # managed TLS) — plug your cert paths into the ssl_certificate lines.

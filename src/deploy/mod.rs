@@ -117,9 +117,35 @@ pub struct EnvOpts<'a> {
 }
 
 pub fn env_content(opts: &EnvOpts) -> Result<String> {
-    if opts.cors.split(',').any(|origin| origin.trim() == "*") && !opts.cors_allow_any_origin {
+    let cors_entries: Vec<&str> = opts
+        .cors
+        .split(',')
+        .map(str::trim)
+        .filter(|origin| !origin.is_empty())
+        .collect();
+    if cors_entries.is_empty() && !opts.cors_allow_any_origin {
+        anyhow::bail!(
+            "--cors cannot be empty in production (pass explicit origins or --cors '*' --cors-allow-any-origin)"
+        );
+    }
+    if cors_entries.contains(&"*") && !opts.cors_allow_any_origin {
         anyhow::bail!(
             "--cors '*' in production requires --cors-allow-any-origin (or pass explicit origins)"
+        );
+    }
+    let ops_bind_trimmed = opts.ops_bind.trim();
+    let ops_addr: std::net::SocketAddr = ops_bind_trimmed.parse().map_err(|e| {
+        anyhow::anyhow!(
+            "--ops-bind '{}' must be a valid host:port socket address (e.g. 127.0.0.1:9090): {e}",
+            opts.ops_bind
+        )
+    })?;
+    if ops_addr.port() == opts.port {
+        anyhow::bail!(
+            "--ops-bind '{}' port ({}) collides with --port ({}); choose a distinct ops port",
+            ops_bind_trimmed,
+            ops_addr.port(),
+            opts.port
         );
     }
     let allow_any = opts.cors_allow_any_origin;
@@ -128,8 +154,8 @@ pub fn env_content(opts: &EnvOpts) -> Result<String> {
         &[
             ("SERVER_HOST", if opts.behind_proxy { "127.0.0.1" } else { "0.0.0.0" }),
             ("SERVER_PORT", &opts.port.to_string()),
-            ("OPS_BIND_ADDR", opts.ops_bind),
-            ("CORS_ORIGINS", opts.cors),
+            ("OPS_BIND_ADDR", ops_bind_trimmed),
+            ("CORS_ORIGINS", opts.cors.trim()),
             (
                 "CORS_ALLOW_ANY_ORIGIN_LINE",
                 if allow_any {
@@ -433,6 +459,42 @@ mod tests {
         })
         .unwrap();
         assert!(explicit.contains("# CORS_ALLOW_ANY_ORIGIN=false"));
+    }
+
+    #[test]
+    fn env_content_rejects_empty_cors_invalid_ops_bind_and_port_collision() {
+        let empty_cors = env_content(&EnvOpts {
+            behind_proxy: true,
+            cors: "  ,  ",
+            cors_allow_any_origin: false,
+            port: 8080,
+            ops_bind: "127.0.0.1:9090",
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(empty_cors.contains("--cors cannot be empty"), "{empty_cors}");
+
+        let bad_ops = env_content(&EnvOpts {
+            behind_proxy: true,
+            cors: "https://a.example",
+            cors_allow_any_origin: false,
+            port: 8080,
+            ops_bind: "not-a-socket-addr",
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(bad_ops.contains("--ops-bind"), "{bad_ops}");
+
+        let collision = env_content(&EnvOpts {
+            behind_proxy: true,
+            cors: "https://a.example",
+            cors_allow_any_origin: false,
+            port: 8080,
+            ops_bind: "127.0.0.1:8080",
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(collision.contains("collides"), "{collision}");
     }
 
     #[test]

@@ -63,7 +63,8 @@ pub async fn ops_get(
 }
 
 /// True when `url` is `http://` to a host that is not loopback (`localhost`,
-/// `127.0.0.0/8`, `::1`), i.e. a bearer token would cross the network in clear.
+/// `*.localhost`, `127.0.0.0/8`, `::1`, or IPv4-mapped `::ffff:127.0.0.0/8`),
+/// i.e. a bearer token would cross the network in clear.
 fn sends_token_in_clear(url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return false;
@@ -74,8 +75,15 @@ fn sends_token_in_clear(url: &str) -> bool {
     let host = parsed.host_str().unwrap_or("");
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     match bare.parse::<std::net::IpAddr>() {
-        Ok(ip) => !ip.is_loopback(),
-        Err(_) => !bare.is_empty() && !bare.eq_ignore_ascii_case("localhost"),
+        Ok(ip) => !ip.to_canonical().is_loopback(),
+        Err(_) => {
+            let trimmed = bare.trim_end_matches('.');
+            !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("localhost")
+                && !trimmed
+                    .to_ascii_lowercase()
+                    .ends_with(".localhost")
+        }
     }
 }
 
@@ -86,7 +94,7 @@ pub fn ops_status_hint(status: u16, path: &str) -> String {
             "{path} returned HTTP {status} — operational endpoint requires bearer auth; pass --ops-token / KNISHIO_OPS_TOKEN (or target OPS_BIND_ADDR via --ops-url / KNISHIO_OPS_URL)"
         ),
         404 => format!(
-            "{path} returned HTTP 404 — operational endpoints are likely isolated on OPS_BIND_ADDR (or blocked at the edge); pass --ops-url / KNISHIO_OPS_URL (e.g. http://127.0.0.1:9090)"
+            "{path} returned HTTP {status} — operational endpoints are likely isolated on OPS_BIND_ADDR (or blocked at the edge); pass --ops-url / KNISHIO_OPS_URL (e.g. http://127.0.0.1:9090)"
         ),
         _ => format!("{path} returned HTTP {status}"),
     }
@@ -114,4 +122,24 @@ pub async fn wait_for_ready(
         sleep(interval).await;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sends_token_in_clear_recognizes_loopback_variants() {
+        assert!(!sends_token_in_clear("http://127.0.0.1:9090/health"));
+        assert!(!sends_token_in_clear("http://[::1]:9090/health"));
+        assert!(!sends_token_in_clear("http://[::ffff:127.0.0.1]:9090/health"));
+        assert!(!sends_token_in_clear("http://localhost:9090/health"));
+        assert!(!sends_token_in_clear("http://localhost.:9090/health"));
+        assert!(!sends_token_in_clear("http://ops.localhost:9090/health"));
+        assert!(!sends_token_in_clear("https://ops.example.com/health"));
+
+        assert!(sends_token_in_clear("http://10.0.0.5:9090/health"));
+        assert!(sends_token_in_clear("http://ops.example.com:9090/health"));
+        assert!(sends_token_in_clear("http://[::ffff:10.0.0.5]:9090/health"));
+    }
 }

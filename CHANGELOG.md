@@ -8,15 +8,22 @@
   (falling back to `--url`), and send `--ops-token` / `KNISHIO_OPS_TOKEN` as a
   bearer token when set. Prefer the environment variable; the token is never
   read from `knishio.toml`. A token sent over plain `http://` to a non-loopback
-  host prints a warning. `knishio init` writes `ops_url = "http://127.0.0.1:9090"`.
+  host prints a warning (recognizing IPv4-mapped loopback `::ffff:127.0.0.0/8`,
+  `localhost.`, and `*.localhost`). `knishio init` writes
+  `ops_url = "http://127.0.0.1:9090"`.
 - **`deploy env` / `deploy bootstrap`: `--ops-bind`** (default `127.0.0.1:9090`)
-  sets `OPS_BIND_ADDR`. **`--cors-allow-any-origin` is now required for
-  `--cors '*'`** (the default), which otherwise stops with an error; pass
-  explicit origins instead to keep CORS restricted.
+  sets `OPS_BIND_ADDR` and validates it as a `SocketAddr` whose port does not
+  collide with `--port`. **`--cors-allow-any-origin` is now required for
+  `--cors '*'`**, and empty `--cors ""` is rejected unless explicitly opted in;
+  pass explicit origins to keep CORS restricted. `nginx-generic.conf.tmpl`
+  places comments on separate lines above dotenv assignments and includes
+  `OPS_BIND_ADDR` and `CORS_ORIGINS`.
 - **`verify`**: six more ops paths are checked as blocked at the edge
   (`/db-check`, `/p2p/status`, `/osmosis/status`, `/ai/status`, `/schema`,
-  `/health`); HTTP 401, 403 and 404 all count as blocked. The `health` check
-  goes through the ops URL.
+  `/health` — 19 baseline checks, 20 with `--write-smoke`); HTTP 401, 403 and
+  404 all count as blocked. The `health` check goes through the ops URL and
+  skips cleanly on an Edge profile without `--ops-url` when `/health` returns
+  403/404 (or 401 without `--ops-token`).
 - **`db`**: an HTTP 503 from `/db-check` (pending migrations or an
   inconsistent schema) renders the report and then exits non-zero; 401, 403 and
   404 stop with a hint to set `--ops-url` / `--ops-token`.

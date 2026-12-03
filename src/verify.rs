@@ -43,8 +43,8 @@ pub struct CheckResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EdgeProfile {
-    /// Public deployment behind a TLS-terminating reverse proxy — all 13
-    /// checks apply.
+    /// Public deployment behind a TLS-terminating reverse proxy — all 19
+    /// baseline checks apply (20 with `--write-smoke`).
     Edge,
     /// Direct validator (typically local dev) — edge-hardening checks are
     /// skipped (/metrics being reachable directly is CORRECT there).
@@ -106,6 +106,35 @@ fn eval_blocked(path: &str, status: u16) -> (CheckStatus, String) {
             CheckStatus::Fail,
             format!("{} publicly reachable (HTTP {})", path, status),
         )
+    }
+}
+
+/// Evaluate `/health` (ops plane) response.
+///
+/// On an Edge profile without `--ops-url`, HTTP 403/404 (isolated ops plane or edge
+/// deny rule) and HTTP 401 without `--ops-token` (inline `OPS_BEARER_TOKEN`) skip
+/// cleanly rather than failing an edge verification run.
+fn eval_ops_health(
+    status: u16,
+    version: &str,
+    profile: EdgeProfile,
+    has_dedicated_ops: bool,
+    has_ops_token: bool,
+) -> (CheckStatus, String) {
+    if status == 200 {
+        (CheckStatus::Pass, format!("version {}", version))
+    } else if profile == EdgeProfile::Edge
+        && !has_dedicated_ops
+        && (matches!(status, 403 | 404) || (status == 401 && !has_ops_token))
+    {
+        (
+            CheckStatus::Skipped,
+            format!(
+                "protected on ops plane (HTTP {status}; pass --ops-url / --ops-token to verify /health directly)"
+            ),
+        )
+    } else {
+        (CheckStatus::Fail, crate::http::ops_status_hint(status, "/health"))
     }
 }
 
@@ -327,21 +356,23 @@ pub async fn run(
         .ops_url
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
+    let has_ops_token = cfg
+        .validator
+        .ops_token
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     checks.push(timed("health", || async {
         let resp = crate::http::ops_get(&cfg.validator, "/health", CHECK_TIMEOUT).await?;
         let status = resp.status().as_u16();
         let body: Value = resp.json().await.unwrap_or(Value::Null);
         let version = body["version"].as_str().unwrap_or("?").to_string();
-        Ok(if status == 200 {
-            (CheckStatus::Pass, format!("version {}", version))
-        } else if profile == EdgeProfile::Edge && !has_dedicated_ops && status == 404 {
-            (
-                CheckStatus::Skipped,
-                "isolated on ops plane (pass --ops-url to verify /health directly)".into(),
-            )
-        } else {
-            (CheckStatus::Fail, crate::http::ops_status_hint(status, "/health"))
-        })
+        Ok(eval_ops_health(
+            status,
+            &version,
+            profile,
+            has_dedicated_ops,
+            has_ops_token,
+        ))
     })
     .await);
 
@@ -501,7 +532,7 @@ pub async fn run(
         }
     }
 
-    // 12. Per-IP rate limiting advertised.
+    // 18. Per-IP rate limiting advertised.
     checks.push(timed("ratelimit-headers", || async {
         let resp = client
             .post(format!("{}/graphql", base))
@@ -524,7 +555,7 @@ pub async fn run(
     })
     .await);
 
-    // 13. TLS certificate health (validity is enforced by the handshake
+    // 19. TLS certificate health (validity is enforced by the handshake
     //     itself unless --insecure; expiry read from the peer cert).
     if is_https && !insecure {
         checks.push(timed("tls-cert", || async {
@@ -579,7 +610,7 @@ pub async fn run(
         });
     }
 
-    // 14 (opt-in). Write-path smoke: mutates the ledger (one meta molecule
+    // 20 (opt-in). Write-path smoke: mutates the ledger (one meta molecule
     // of type KNISHIO_VERIFY_SMOKE) — confirmation-gated for non-local targets.
     if smoke {
         crate::target::confirm_mutation(
@@ -734,5 +765,45 @@ mod tests {
     fn blocked_accepts_401() {
         assert_eq!(eval_blocked("/metrics", 401).0, CheckStatus::Pass);
         assert_eq!(eval_blocked("/metrics", 500).0, CheckStatus::Fail);
+    }
+
+    #[test]
+    fn ops_health_skips_protected_edge_without_ops_url_and_fails_otherwise() {
+        assert_eq!(
+            eval_ops_health(200, "0.10.4", EdgeProfile::Edge, false, false).0,
+            CheckStatus::Pass
+        );
+        // Edge without --ops-url skips 404, 403, and unauthenticated 401.
+        assert_eq!(
+            eval_ops_health(404, "?", EdgeProfile::Edge, false, false).0,
+            CheckStatus::Skipped
+        );
+        assert_eq!(
+            eval_ops_health(403, "?", EdgeProfile::Edge, false, false).0,
+            CheckStatus::Skipped
+        );
+        assert_eq!(
+            eval_ops_health(401, "?", EdgeProfile::Edge, false, false).0,
+            CheckStatus::Skipped
+        );
+        // Passing --ops-token with a rejected 401 must fail (wrong token).
+        assert_eq!(
+            eval_ops_health(401, "?", EdgeProfile::Edge, false, true).0,
+            CheckStatus::Fail
+        );
+        // Dedicated --ops-url returning 404/403 must fail.
+        assert_eq!(
+            eval_ops_health(404, "?", EdgeProfile::Edge, true, false).0,
+            CheckStatus::Fail
+        );
+        assert_eq!(
+            eval_ops_health(403, "?", EdgeProfile::Edge, true, false).0,
+            CheckStatus::Fail
+        );
+        // Direct profile expects /health to work unless misconfigured.
+        assert_eq!(
+            eval_ops_health(404, "?", EdgeProfile::Direct, false, false).0,
+            CheckStatus::Fail
+        );
     }
 }
