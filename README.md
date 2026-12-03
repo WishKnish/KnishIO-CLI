@@ -152,6 +152,8 @@ For production, `knishio init` generates a `knishio.toml` that points to `docker
 | `KNISHIO_DB_USER` | `database.user` | `knishio` |
 | `KNISHIO_DB_NAME` | `database.name` | `knishio` |
 | `KNISHIO_INSECURE_TLS` | `validator.insecure_tls` | `false` |
+| `KNISHIO_OPS_URL` | `validator.ops_url` | *(unset → `validator.url`)* |
+| `KNISHIO_OPS_TOKEN` | *(never read from `knishio.toml`)* | *(unset)* |
 | `KNISHIO_ACCEL` | `default_accel` | *(unset → auto-detect)* |
 
 ### Global CLI Flags
@@ -174,6 +176,21 @@ For production, `knishio init` generates a `knishio.toml` that points to `docker
 
 `--accel auto` (default) auto-detects the host; any other value forces a specific stack and skips detection. See [Hardware Acceleration](#hardware-acceleration) for the full decision table.
 
+### Ops endpoints
+
+The validator's operational endpoints (`/health`, `/metrics`, `/config`,
+`/db-check`, `/p2p/status`, `/osmosis/status`, `/ai/status`, `/schema`) leave
+the public port in production: they are served on `OPS_BIND_ADDR` (usually
+`127.0.0.1:9090`), or on the main port behind `OPS_BEARER_TOKEN`. `health
+--full`, `metrics`, `config`, `db`, `ai`, `p2p`, `osmosis`, `schema export`
+and the check after `backup restore` call them through the ops URL (precedence:
+`--ops-url`, `KNISHIO_OPS_URL`, `[validator] ops_url`, `--url`). `knishio init` writes
+`ops_url = "http://127.0.0.1:9090"`, the port the production compose file
+publishes on host loopback. For token mode, prefer `KNISHIO_OPS_TOKEN` over
+`--ops-token` (argv is visible in `ps` and shell history); the token is never
+read from `knishio.toml`, and the CLI warns when it would send it over plain
+`http://` to a non-loopback host. `/healthz` and `/readyz` stay public.
+
 ## Deployment orchestration
 
 `knishio deploy` generates the artifacts that stand up a bare-metal validator
@@ -186,7 +203,7 @@ for review by default**; ship/upgrade take `--execute` to run their ssh steps.
 knishio package --target linux --arch amd64
 
 # 2. Generate the deployment artifacts (bootstrap script, env, nginx, CD pair)
-knishio deploy bootstrap --user forge --behind-proxy --cors '*'
+knishio deploy bootstrap --user forge --behind-proxy --cors https://app.example.com
 knishio deploy edge --domain testnet.example.com --flavor forge --forge-server-id 12345
 knishio deploy forge --user forge
 

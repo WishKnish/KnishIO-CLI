@@ -91,7 +91,7 @@ server {
     location = /health         { return 404; }
 
     # Everything else: /graphql (POST + playground), /healthz, /readyz,
-    # /health, /dag, /docs, /schema.
+    # /dag, /docs.
     location / {
         proxy_pass http://127.0.0.1:{{UPSTREAM_PORT}};
         proxy_http_version 1.1;

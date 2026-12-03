@@ -157,6 +157,7 @@ fn generate_config(validator_dir: &Path, force: bool) -> Result<()> {
 
 [validator]
 url = "https://localhost:8080"
+ops_url = "http://127.0.0.1:9090"   # ops listener (OPS_BIND_ADDR), published on host loopback by docker-compose.production.yml
 insecure_tls = true   # Set to false once you have real TLS certificates
 
 [docker]
@@ -383,5 +384,16 @@ mod tests {
         fs::write(secrets.join("validator_kem_secret"), "keep-kem").unwrap();
         generate_secrets(&secrets).unwrap();
         assert_eq!(read(&secrets, "validator_kem_secret"), "keep-kem");
+    }
+
+    #[test]
+    fn init_writes_ops_url() {
+        let dir = tmpdir("opsurl");
+        generate_config(&dir, false).unwrap();
+        let parsed: toml::Value = toml::from_str(&read(&dir, "knishio.toml")).unwrap();
+        assert_eq!(
+            parsed["validator"]["ops_url"].as_str(),
+            Some("http://127.0.0.1:9090")
+        );
     }
 }

@@ -99,7 +99,7 @@ fn eval_graphql(body: &Value) -> (CheckStatus, String) {
 }
 
 fn eval_blocked(path: &str, status: u16) -> (CheckStatus, String) {
-    if status == 404 || status == 403 {
+    if matches!(status, 401 | 403 | 404) {
         (CheckStatus::Pass, format!("{} → {}", path, status))
     } else {
         (
@@ -728,5 +728,11 @@ mod tests {
             assert_eq!(eval_blocked(path, 403).0, CheckStatus::Pass);
             assert_eq!(eval_blocked(path, 200).0, CheckStatus::Fail);
         }
+    }
+
+    #[test]
+    fn blocked_accepts_401() {
+        assert_eq!(eval_blocked("/metrics", 401).0, CheckStatus::Pass);
+        assert_eq!(eval_blocked("/metrics", 500).0, CheckStatus::Fail);
     }
 }

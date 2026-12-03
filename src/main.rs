@@ -535,7 +535,7 @@ enum DeployCommands {
         /// CORS_ORIGINS value ("*" or comma-separated origins).
         #[arg(long, default_value = "*")]
         cors: String,
-        /// Explicitly set CORS_ALLOW_ANY_ORIGIN=true (auto-enabled when --cors contains "*").
+        /// Set CORS_ALLOW_ANY_ORIGIN=true; required when --cors contains "*" (the default).
         #[arg(long)]
         cors_allow_any_origin: bool,
         /// Validator port.
@@ -565,7 +565,7 @@ enum DeployCommands {
         behind_proxy: bool,
         #[arg(long, default_value = "*")]
         cors: String,
-        /// Explicitly set CORS_ALLOW_ANY_ORIGIN=true (auto-enabled when --cors contains "*").
+        /// Set CORS_ALLOW_ANY_ORIGIN=true; required when --cors contains "*" (the default).
         #[arg(long)]
         cors_allow_any_origin: bool,
         #[arg(long, default_value_t = 8080)]

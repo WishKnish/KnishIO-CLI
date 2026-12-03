@@ -146,20 +146,41 @@ pub async fn db_check(cfg: &crate::config::ValidatorConfig) -> Result<()> {
     let resp = crate::http::ops_get(cfg, "/db-check", crate::http::DEFAULT_TIMEOUT).await?;
     let status = resp.status().as_u16();
     let body = resp.text().await.unwrap_or_default();
-    if status != 200 {
+    db_check_report(status, &body)
+}
+
+/// 401/403/404 mean the ops path is not reachable here. Any other status
+/// (notably 503, which the validator returns with the full report when the
+/// schema is inconsistent or migrations are pending) carries the body to render.
+fn db_check_report(status: u16, body: &str) -> Result<()> {
+    if matches!(status, 401 | 403 | 404) {
         anyhow::bail!(
             "{}: {}",
             crate::http::ops_status_hint(status, "/db-check"),
             body.trim()
         );
     }
+    if render_db_check(body) {
+        Ok(())
+    } else {
+        anyhow::bail!("database check failed (HTTP {status}); see the report above")
+    }
+}
 
-    if let Ok(json) = serde_json::from_str::<Value>(&body) {
+/// Render a `/db-check` body. Returns `true` only when the body parses and
+/// reports a consistent schema with current migrations.
+fn render_db_check(body: &str) -> bool {
+    let Ok(json) = serde_json::from_str::<Value>(body) else {
+        println!("{}", body);
+        return false;
+    };
+    {
         let is_consistent = json
             .get("consistency")
             .and_then(|c| c.get("is_consistent"))
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let mut ok = is_consistent;
 
         if is_consistent {
             output::success("Database consistency check passed");
@@ -180,6 +201,7 @@ pub async fn db_check(cfg: &crate::config::ValidatorConfig) -> Result<()> {
                 .get("is_current")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            ok = ok && is_current;
 
             output::header("Migrations");
             println!("  Applied: {} / {} expected", applied, expected);
@@ -221,8 +243,22 @@ pub async fn db_check(cfg: &crate::config::ValidatorConfig) -> Result<()> {
                 }
             }
         }
-    } else {
-        println!("{}", body);
+        ok
     }
-    Ok(())
+}
+
+#[cfg(test)]
+mod db_check_tests {
+    use super::*;
+
+    #[test]
+    fn db_check_renders_503_body() {
+        let pending = r#"{"consistency":{"is_consistent":true},"migrations":{"applied_count":83,"expected_count":84,"is_current":false}}"#;
+        let err = db_check_report(503, pending).unwrap_err().to_string();
+        assert!(err.contains("see the report above"), "{err}");
+        assert!(!err.contains("is_current"), "raw body must not replace the report: {err}");
+        let current = r#"{"consistency":{"is_consistent":true},"migrations":{"applied_count":84,"expected_count":84,"is_current":true}}"#;
+        assert!(db_check_report(200, current).is_ok());
+        assert!(db_check_report(404, current).is_err());
+    }
 }

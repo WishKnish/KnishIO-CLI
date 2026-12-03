@@ -117,8 +117,12 @@ pub struct EnvOpts<'a> {
 }
 
 pub fn env_content(opts: &EnvOpts) -> Result<String> {
-    let allow_any = opts.cors_allow_any_origin
-        || opts.cors.split(',').any(|origin| origin.trim() == "*");
+    if opts.cors.split(',').any(|origin| origin.trim() == "*") && !opts.cors_allow_any_origin {
+        anyhow::bail!(
+            "--cors '*' in production requires --cors-allow-any-origin (or pass explicit origins)"
+        );
+    }
+    let allow_any = opts.cors_allow_any_origin;
     render(
         include_str!("templates/env.production.tmpl"),
         &[
@@ -385,7 +389,7 @@ mod tests {
         let e = env_content(&EnvOpts {
             behind_proxy: true,
             cors: "*",
-            cors_allow_any_origin: false,
+            cors_allow_any_origin: true,
             port: 8080,
             ops_bind: "127.0.0.1:9090",
         })
@@ -400,7 +404,7 @@ mod tests {
         let open = env_content(&EnvOpts {
             behind_proxy: false,
             cors: "*",
-            cors_allow_any_origin: false,
+            cors_allow_any_origin: true,
             port: 8080,
             ops_bind: "127.0.0.1:9090",
         })
@@ -409,11 +413,34 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_wildcard_cors_requires_opt_in() {
+        let err = env_content(&EnvOpts {
+            behind_proxy: true,
+            cors: "https://a.example, *",
+            cors_allow_any_origin: false,
+            port: 8080,
+            ops_bind: "127.0.0.1:9090",
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--cors-allow-any-origin"), "{err}");
+        let explicit = env_content(&EnvOpts {
+            behind_proxy: true,
+            cors: "https://a.example",
+            cors_allow_any_origin: false,
+            port: 8080,
+            ops_bind: "127.0.0.1:9090",
+        })
+        .unwrap();
+        assert!(explicit.contains("# CORS_ALLOW_ANY_ORIGIN=false"));
+    }
+
+    #[test]
     fn bootstrap_hard_gates_present() {
         let env_body = env_content(&EnvOpts {
             behind_proxy: true,
             cors: "*",
-            cors_allow_any_origin: false,
+            cors_allow_any_origin: true,
             port: 8080,
             ops_bind: "127.0.0.1:9090",
         })

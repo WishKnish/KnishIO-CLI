@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Ops endpoints through a separate URL.** `health --full`, `metrics`,
+  `config`, `db`, `ai`, `p2p`, `osmosis`, `schema export` and the check after
+  `backup restore` use `--ops-url` / `KNISHIO_OPS_URL` / `[validator] ops_url`
+  (falling back to `--url`), and send `--ops-token` / `KNISHIO_OPS_TOKEN` as a
+  bearer token when set. Prefer the environment variable; the token is never
+  read from `knishio.toml`. A token sent over plain `http://` to a non-loopback
+  host prints a warning. `knishio init` writes `ops_url = "http://127.0.0.1:9090"`.
+- **`deploy env` / `deploy bootstrap`: `--ops-bind`** (default `127.0.0.1:9090`)
+  sets `OPS_BIND_ADDR`. **`--cors-allow-any-origin` is now required for
+  `--cors '*'`** (the default), which otherwise stops with an error; pass
+  explicit origins instead to keep CORS restricted.
+- **`verify`**: six more ops paths are checked as blocked at the edge
+  (`/db-check`, `/p2p/status`, `/osmosis/status`, `/ai/status`, `/schema`,
+  `/health`); HTTP 401, 403 and 404 all count as blocked. The `health` check
+  goes through the ops URL.
+- **`db`**: an HTTP 503 from `/db-check` (pending migrations or an
+  inconsistent schema) renders the report and then exits non-zero; 401, 403 and
+  404 stop with a hint to set `--ops-url` / `--ops-token`.
 - **Security: the deploy sudoers drop-in pins `upgrade.sh` arguments.** The
   deploy user may run `upgrade.sh` as root only as `upgrade.sh <bin>`,
   `--skip-backup <bin>`, `--check <bin>` and `--rollback`, where `<bin>` is the

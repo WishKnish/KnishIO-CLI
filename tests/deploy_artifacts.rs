@@ -35,6 +35,7 @@ fn bootstrap_artifact_invariants() {
             "deploy", "bootstrap",
             "--user", "forge",
             "--behind-proxy",
+            "--cors-allow-any-origin",
             "--output", dir.to_str().unwrap(),
         ])
         .output()
@@ -146,6 +147,7 @@ fn bootstrap_alerting_flags_reach_the_unit() {
         .args([
             "deploy", "bootstrap",
             "--user", "forge",
+            "--cors-allow-any-origin",
             "--alert-cmd", "/usr/local/bin/pager.sh",
             "--ping-url", "https://example.invalid/ping/abc",
             "--output", dir.to_str().unwrap(),
@@ -171,7 +173,7 @@ fn env_artifact_variants() {
     let dir = tmpdir("env");
     // Behind proxy.
     assert!(knishio()
-        .args(["deploy", "env", "--behind-proxy", "--output", dir.to_str().unwrap()])
+        .args(["deploy", "env", "--behind-proxy", "--cors-allow-any-origin", "--output", dir.to_str().unwrap()])
         .output()
         .unwrap()
         .status

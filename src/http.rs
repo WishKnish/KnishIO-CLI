@@ -49,11 +49,34 @@ pub async fn ops_get(
     let c = client(cfg.insecure_tls, timeout)?;
     let mut req = c.get(&url);
     if let Some(tok) = cfg.ops_token.as_deref().filter(|s| !s.trim().is_empty()) {
+        if sends_token_in_clear(&url) {
+            eprintln!(
+                "warning: sending the ops bearer token over plain http to a non-loopback host ({})",
+                cfg.ops_base_url()
+            );
+        }
         req = req.bearer_auth(tok);
     }
     req.send()
         .await
         .with_context(|| format!("Failed to GET {path} from {} — is the validator ops listener reachable?", cfg.ops_base_url()))
+}
+
+/// True when `url` is `http://` to a host that is not loopback (`localhost`,
+/// `127.0.0.0/8`, `::1`), i.e. a bearer token would cross the network in clear.
+fn sends_token_in_clear(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "http" {
+        return false;
+    }
+    let host = parsed.host_str().unwrap_or("");
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) => !ip.is_loopback(),
+        Err(_) => !bare.is_empty() && !bare.eq_ignore_ascii_case("localhost"),
+    }
 }
 
 /// Actionable operator hint when an operational endpoint returns 401/403/404.
