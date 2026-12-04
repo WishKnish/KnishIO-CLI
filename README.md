@@ -227,6 +227,23 @@ knishio deploy upgrade --host forge@testnet.example.com --rollback --execute
 The `[deploy]` config section supplies defaults (`host`, `domain`, `arch`,
 `staging_dir`) so the flags above collapse to bare subcommands.
 
+`deploy bootstrap --pg-major <16|18|19>` picks the PGDG PostgreSQL major
+(default `19`; `18` matches the RDS pin). A host that already runs a cluster
+of another major keeps it: the script prints a note instead of installing a
+second, empty cluster (upgrade with the validator's
+`deploy/BARE-METAL-DEPLOYMENT.md` §13). The bootstrap needs a validator
+tarball that ships `knishio-migrate.service` and
+`postgres-init/20-grants.sql`, and checks that before it changes anything.
+
+On a fresh database it creates split roles: `knishio_migrator` owns the schema
+and runs the migrations through the one-shot `knishio-migrate.service`, whose
+DSN is in `/etc/knishio/migrator.env` (`root:root`, mode 600); the validator
+serves as `knishio_app` with `DATABASE_SKIP_MIGRATIONS=true` in
+`/etc/knishio/.env` and only verifies the schema. Grants and ownership come
+from the tarball's `postgres-init/20-grants.sql`. An existing database is left
+as it is; a single-role host is pointed at the role cutover (§2.1 of the
+runbook) or at `DATABASE_ALLOW_SUPERUSER=true` as a break-glass setting.
+
 ## Targets and safety
 
 Every command prints a `TARGET:` banner naming exactly where its effects land
@@ -379,8 +396,11 @@ What it creates:
 | File/Directory | Contents |
 |----------------|----------|
 | `secrets/jwt_secret` | Random 64-character hex string |
-| `secrets/db_password` | Random 32-character alphanumeric password |
-| `secrets/db_url` | Full Postgres connection string with generated password |
+| `secrets/db_password` | Bootstrap superuser (`knishio`) password of the bundled Postgres; mounted only into the Postgres container |
+| `secrets/db_migrator_password` | Password of `knishio_migrator`, the schema owner |
+| `secrets/db_app_password` | Password of `knishio_app`, the serving role |
+| `secrets/db_url` | Serving DSN (`postgres://knishio_app:…@postgres:5432/knishio`) |
+| `secrets/db_migration_url` | Migrator DSN (`postgres://knishio_migrator:…@postgres:5432/knishio`), used only by the migrate step |
 | `knishio.toml` | CLI config pointing to `docker-compose.production.yml` |
 | `.env.production` | Environment config (CORS origins, feature flags) |
 | `certs/` | Self-signed TLS certificate and key (if `--tls`) |
@@ -397,7 +417,11 @@ knishio init --tls --cors "https://myapp.example.com"
 knishio init --cors "https://myapp.example.com"
 ```
 
-Running `init` again is safe — it skips files that already exist.
+Running `init` again is safe — it skips files that already exist. A `secrets/`
+directory written before the role split (no `db_migration_url`) is kept as it
+is and `init` warns: the role passwords would not match the existing database
+volume, so follow the validator's `deploy/BARE-METAL-DEPLOYMENT.md` §13.2
+before `knishio start`.
 
 ### Production vs Standalone
 

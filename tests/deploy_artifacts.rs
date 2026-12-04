@@ -92,9 +92,10 @@ fn bootstrap_artifact_invariants() {
     assert!(!s.contains("Environment=PING_URL="), "PING_URL must be absent unless requested");
 
     // PROD-009 hardening invariants:
-    // - DB password never placed on psql argv (uses \getenv + \gexec)
-    assert!(s.contains("\\getenv dbpass DBPASS"));
-    assert!(!s.contains("WITH PASSWORD '${DBPASS}'"));
+    // - DB passwords never placed on psql argv (uses \getenv + \gexec)
+    assert!(s.contains("\\getenv migpass MIGPASS"));
+    assert!(s.contains("\\getenv apppass APPPASS"));
+    assert!(!s.contains("WITH PASSWORD '${"));
     // - /etc/knishio and secrets are root:knishio 750/640 (validator cannot tamper)
     assert!(s.contains("install -d -m 750 -o root -g knishio /etc/knishio"));
     assert!(s.contains("install -d -m 700 -o root -g root /var/backups/knishio"));
@@ -113,7 +114,7 @@ fn bootstrap_artifact_invariants() {
     assert!(s.contains("chown root:knishio /etc/knishio && chmod 750 /etc/knishio"));
     // Root must refuse to chown through a link the knishio user planted under /etc/knishio.
     let link_gate = s
-        .find("for f in /etc/knishio/jwt.secret /etc/knishio/kem.secret /etc/knishio/.env; do")
+        .find("for f in /etc/knishio/jwt.secret /etc/knishio/kem.secret /etc/knishio/.env /etc/knishio/migrator.env; do")
         .expect("symlink gate");
     let preserve = s.find("secrets already present").expect("preserve branch");
     assert!(link_gate < preserve, "symlink gate must run before any chown of the secrets");
@@ -135,6 +136,95 @@ fn bootstrap_artifact_invariants() {
     assert!(s.contains("chown root:root -- \"$dest\""));
     assert!(s.contains("chmod 600 -- \"$dest\""));
     assert!(s.contains("rmdir /var/lib/knishio/backups 2>/dev/null || true"));
+
+    // PG-009 split roles: knishio_migrator owns the schema, knishio_app serves.
+    assert!(!s.contains("CREATE USER knishio WITH"), "the single owner+serving role is gone");
+    assert!(s.contains("ROLE knishio_migrator LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L"));
+    assert!(s.contains("ROLE knishio_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L"));
+    assert!(!s.contains("GRANT ALL"), "grants come from the validator's canonical grants file");
+    let grants = s
+        .find("-d knishio -f - < \"$PKG/postgres-init/20-grants.sql\"")
+        .expect("canonical grants file run as postgres");
+    let vector_ext = s.find("CREATE EXTENSION IF NOT EXISTS vector").unwrap();
+    assert!(vector_ext < grants, "extensions exist before the grants file assigns ownership");
+    assert!(s.contains("useradd --system --user-group --no-create-home --shell /usr/sbin/nologin knishio-migrate"));
+    // The tarball must carry the split-role files; checked before any change to the host.
+    let tar_gate = s
+        .find("FATAL: this bootstrap needs a validator tarball that ships knishio-migrate.service and postgres-init/20-grants.sql")
+        .expect("tarball content gate");
+    let first_apt = s.find("apt-get update").expect("apt");
+    assert!(tar_gate < first_apt, "tarball gate must run before anything is installed");
+    // SHAKE256 chain of custody is checked before the database is touched.
+    let shake = s.find("FATAL: SHAKE256 mismatch").expect("shake gate");
+    let create_db = s.find("CREATE DATABASE knishio;").expect("create db");
+    assert!(shake < create_db, "tarball hash must be checked before any database change");
+    // An existing cluster of another major is kept, never doubled.
+    assert!(s.contains("pg_lsclusters -h"));
+    assert!(s.contains("NOTE: existing PostgreSQL $OTHER_PG cluster found; not installing 19 (see BARE-METAL-DEPLOYMENT.md §13 to upgrade)"));
+    assert!(!s.contains("parity"), "the banner must not claim parity with the compose pins");
+    // Existing single-role database: create nothing, point at the cutover.
+    assert!(s.contains("NOTE: existing single-role database: follow BARE-METAL-DEPLOYMENT.md §2.1 (role cutover) or set DATABASE_ALLOW_SUPERUSER=true in /etc/knishio/.env"));
+    // The migrator DSN lives only in the root-only migrator.env, never in the server's .env.
+    assert!(s.contains("install -m 600 -o root -g root /dev/null /etc/knishio/migrator.env"));
+    assert!(s.contains("chown root:root /etc/knishio/migrator.env && chmod 600 /etc/knishio/migrator.env"));
+    assert_eq!(s.matches("DATABASE_MIGRATION_URL").count(), 1, "one migrator DSN line only");
+    let dsn_line = s.lines().find(|l| l.contains("DATABASE_MIGRATION_URL")).unwrap();
+    assert!(dsn_line.starts_with("  printf 'KNISHIO_ENV=production\\nDATABASE_MIGRATION_URL=postgres://knishio_migrator:%s@127.0.0.1:5432/knishio"));
+    // The server's .env is written verbatim (quoted heredoc) and serves as knishio_app.
+    assert!(s.contains("cat > /etc/knishio/.env <<'ENVEOF'"));
+    assert!(s.contains("DATABASE_URL=postgres://knishio_app:__KNISHIO_DB_PASS__@127.0.0.1:5432/knishio"));
+    assert!(s.contains("DATABASE_SKIP_MIGRATIONS=true"));
+    assert!(s.contains("sed -i \"s|__KNISHIO_DB_PASS__|${APPPASS}|\" /etc/knishio/.env"));
+    // Migrations run as knishio_migrator before the validator first starts.
+    assert!(s.contains("install -m 644 -o root -g root knishio-migrate.service   /etc/systemd/system/"));
+    let migrate = s
+        .find("systemctl start knishio-migrate.service || { journalctl -u knishio-migrate -n 80 --no-pager; exit 1; }")
+        .expect("migrate unit start");
+    let reload = s.find("systemctl daemon-reload").expect("daemon-reload");
+    assert!(reload < migrate && migrate < enable, "migrate after daemon-reload, before the validator starts");
+}
+
+/// `--pg-major` reaches the package names and the existing-cluster check; anything outside
+/// 16/18/19 is refused before an artifact is written.
+#[test]
+fn bootstrap_pg_major_selects_the_packages() {
+    for major in ["16", "18", "19"] {
+        let dir = tmpdir(&format!("bootstrap-pg{major}"));
+        let out = knishio()
+            .args([
+                "deploy", "bootstrap",
+                "--user", "forge",
+                "--cors", "https://app.example.com",
+                "--pg-major", major,
+                "--output", dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        let script = dir.join("knishio-bootstrap.sh");
+        bash_n(&script);
+        let s = std::fs::read_to_string(&script).unwrap();
+        assert!(s.contains(&format!("apt-get install -y postgresql-{major} postgresql-{major}-pgvector")));
+        assert!(s.contains(&format!("awk '$1 != \"{major}\" {{ print $1; exit }}'")));
+        for other in ["16", "18", "19"].iter().filter(|o| **o != major) {
+            assert!(!s.contains(&format!("postgresql-{other}")), "pg {major} script names postgresql-{other}");
+        }
+    }
+
+    let dir = tmpdir("bootstrap-pg17");
+    let out = knishio()
+        .args([
+            "deploy", "bootstrap",
+            "--user", "forge",
+            "--cors", "https://app.example.com",
+            "--pg-major", "17",
+            "--output", dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "--pg-major 17 must be refused");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--pg-major"));
+    assert!(!dir.join("knishio-bootstrap.sh").exists());
 }
 
 /// The alerting channel is opt-in, so the flags must actually reach the generated unit —
@@ -186,6 +276,12 @@ fn env_artifact_variants() {
     assert!(e.contains("KNISHIO_ENV=production"));
     assert!(e.contains("JWT_SECRET_FILE="));
     assert!(e.contains("VALIDATOR_KEM_SECRET_FILE="));
+    // PG-009: the server connects as the non-owner app role and never migrates; the
+    // migrator DSN is not part of this file.
+    assert!(e.contains("DATABASE_URL=postgres://knishio_app:__KNISHIO_DB_PASS__@127.0.0.1:5432/knishio"));
+    assert!(e.contains("DATABASE_SKIP_MIGRATIONS=true"));
+    assert!(!e.contains("DATABASE_MIGRATION_URL"));
+    assert!(!e.contains("postgres://knishio:"));
 
     // Explicit origin without wildcard keeps CORS_ALLOW_ANY_ORIGIN commented out.
     let dir2 = tmpdir("env-explicit-cors");

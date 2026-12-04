@@ -555,6 +555,11 @@ enum DeployCommands {
         /// report. Also covers the edge (nginx/TLS) blind spot of probing 127.0.0.1.
         #[arg(long)]
         ping_url: Option<String>,
+        /// PostgreSQL major installed from PGDG: 19 (self-managed default), 18 (matches
+        /// RDS) or 16. A host that already runs a cluster of another major keeps it and
+        /// gets no second cluster.
+        #[arg(long, default_value = "19", value_parser = deploy::SUPPORTED_PG_MAJORS)]
+        pg_major: String,
         /// Output directory for generated artifacts.
         #[arg(long, default_value = "deploy-artifacts")]
         output: PathBuf,
@@ -1773,6 +1778,7 @@ async fn main() -> Result<()> {
                 ops_bind,
                 alert_cmd,
                 ping_url,
+                pg_major,
                 output,
             } => {
                 deploy::bootstrap(
@@ -1785,6 +1791,7 @@ async fn main() -> Result<()> {
                     &ops_bind,
                     alert_cmd.as_deref(),
                     ping_url.as_deref(),
+                    &pg_major,
                 )
                 .await?;
             }

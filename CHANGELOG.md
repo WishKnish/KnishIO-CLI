@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **Breaking: `deploy bootstrap` provisions split database roles (PG-009).**
+  A fresh database gets `knishio_migrator` (owns the schema, runs the
+  migrations through the one-shot `knishio-migrate.service`, DSN in the
+  root-only `/etc/knishio/migrator.env`, system user `knishio-migrate`) and
+  `knishio_app` (serves; `/etc/knishio/.env` now has
+  `DATABASE_URL=postgres://knishio_app:…` and `DATABASE_SKIP_MIGRATIONS=true`).
+  Grants and ownership come from the tarball's `postgres-init/20-grants.sql`;
+  migrations run before the validator first starts. The script refuses a
+  tarball without `knishio-migrate.service` and `postgres-init/20-grants.sql`
+  before it changes anything, and checks the SHAKE256 sum before any database
+  change. An existing database is left as it is; a single-role host gets a
+  note pointing at the role cutover (validator `BARE-METAL-DEPLOYMENT.md` §2.1)
+  or `DATABASE_ALLOW_SUPERUSER=true`. The `.env` body is now written verbatim
+  (quoted heredoc), so its comments are no longer shell-expanded on the host.
+- **`deploy bootstrap --pg-major <16|18|19>`**, default **19** (was a fixed
+  16). When the host already runs a PostgreSQL cluster of another major, the
+  script prints a note and installs no PostgreSQL package, instead of
+  creating a second, empty cluster.
+- **`init` writes split-role secrets.** A fresh `secrets/` gains
+  `db_migrator_password`, `db_app_password` and `db_migration_url`; `db_url`
+  now uses `knishio_app` and its own password (`db_password` stays the
+  bootstrap superuser's). An existing `secrets/` without `db_migration_url`
+  is kept and `init` warns to follow the validator's
+  `BARE-METAL-DEPLOYMENT.md` §13.2 before `knishio start`.
 - **Ops endpoints through a separate URL.** `health --full`, `metrics`,
   `config`, `db`, `ai`, `p2p`, `osmosis`, `schema export` and the check after
   `backup restore` use `--ops-url` / `KNISHIO_OPS_URL` / `[validator] ops_url`

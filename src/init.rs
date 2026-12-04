@@ -2,7 +2,9 @@
 //!
 //! Generates:
 //! - `knishio.toml` with production defaults
-//! - `secrets/` directory with jwt_secret, db_password, db_url, validator_kem_secret
+//! - `secrets/` directory with jwt_secret, db_password (bootstrap superuser),
+//!   db_migrator_password, db_app_password, db_url (serving role),
+//!   db_migration_url (schema owner) and validator_kem_secret
 //! - `.env.production` from template
 //! - Self-signed TLS certificates (optional)
 
@@ -87,11 +89,14 @@ pub async fn run(
 
 /// Generate cryptographic secrets in the secrets directory.
 ///
-/// A fresh directory gets all four secrets. An existing directory keeps every
-/// file it has and only gains a missing `validator_kem_secret` (installs made
-/// before the ML-KEM guard never received one, and production refuses to boot
-/// without it). jwt/db files are never backfilled: `db_url` embeds
-/// `db_password`, so writing either alone could desync them.
+/// A fresh directory gets every secret: `db_password` for the bootstrap superuser
+/// `knishio` of the bundled Postgres, `db_migrator_password` and `db_app_password` for the
+/// split roles the Postgres init scripts create, `db_url` (serving role `knishio_app`) and
+/// `db_migration_url` (schema owner `knishio_migrator`, used only by the migrate step).
+/// An existing directory keeps every file it has and only gains a missing
+/// `validator_kem_secret` (installs made before the ML-KEM guard never received one, and
+/// production refuses to boot without it). DB files are never backfilled: the passwords
+/// already live in the database volume, so new files would not match it.
 fn generate_secrets(secrets_dir: &Path) -> Result<()> {
     if secrets_dir.exists() {
         output::warn("secrets/ already exists — keeping existing secrets");
@@ -101,6 +106,11 @@ fn generate_secrets(secrets_dir: &Path) -> Result<()> {
             write_secret(&kem_path, &generate_hex(64))?;
             output::success("Added missing secrets/validator_kem_secret (ML-KEM server identity)");
         }
+        if !secrets_dir.join("db_migration_url").exists() {
+            output::warn(
+                "secrets/ predates the role split: follow the validator's BARE-METAL-DEPLOYMENT.md §13.2 before knishio start",
+            );
+        }
         return Ok(());
     }
 
@@ -109,16 +119,22 @@ fn generate_secrets(secrets_dir: &Path) -> Result<()> {
     // JWT secret: 64-char hex
     write_secret(&secrets_dir.join("jwt_secret"), &generate_hex(64))?;
 
-    // DB password: 32-char alphanumeric
-    let db_password = generate_password(32);
-    write_secret(&secrets_dir.join("db_password"), &db_password)?;
+    // DB passwords: 32-char alphanumeric, one per role. `db_password` belongs to the
+    // bootstrap superuser and is mounted only into the Postgres container.
+    write_secret(&secrets_dir.join("db_password"), &generate_password(32))?;
+    let migrator_password = generate_password(32);
+    write_secret(&secrets_dir.join("db_migrator_password"), &migrator_password)?;
+    let app_password = generate_password(32);
+    write_secret(&secrets_dir.join("db_app_password"), &app_password)?;
 
-    // DB URL: full connection string using the generated password
-    let db_url = format!(
-        "postgres://knishio:{}@postgres:5432/knishio",
-        db_password
-    );
+    // DSNs: the validator serves as knishio_app; only the migrate step gets the owner's DSN.
+    let db_url = format!("postgres://knishio_app:{}@postgres:5432/knishio", app_password);
     write_secret(&secrets_dir.join("db_url"), &db_url)?;
+    let db_migration_url = format!(
+        "postgres://knishio_migrator:{}@postgres:5432/knishio",
+        migrator_password
+    );
+    write_secret(&secrets_dir.join("db_migration_url"), &db_migration_url)?;
 
     // ML-KEM server identity: 64-char hex, independent of the JWT secret
     write_secret(&secrets_dir.join("validator_kem_secret"), &generate_hex(64))?;
@@ -348,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_dir_generates_all_four_secrets() {
+    fn fresh_dir_generates_split_role_secrets() {
         let secrets = tmpdir("fresh").join("secrets");
         generate_secrets(&secrets).unwrap();
 
@@ -357,7 +373,18 @@ mod tests {
         assert_hex64(&kem);
         assert_hex64(&jwt);
         assert_ne!(kem, jwt, "ML-KEM identity must be independent of the JWT secret");
-        assert!(read(&secrets, "db_url").contains(&read(&secrets, "db_password")));
+
+        let superuser = read(&secrets, "db_password");
+        let migrator = read(&secrets, "db_migrator_password");
+        let app = read(&secrets, "db_app_password");
+        assert!(superuser != migrator && superuser != app && migrator != app, "one password per role");
+        let db_url = read(&secrets, "db_url");
+        assert!(db_url.starts_with("postgres://knishio_app:"), "{db_url}");
+        assert!(db_url.contains(&app));
+        assert!(!db_url.contains(&superuser), "the serving DSN must not carry the superuser password");
+        let migration_url = read(&secrets, "db_migration_url");
+        assert!(migration_url.starts_with("postgres://knishio_migrator:"), "{migration_url}");
+        assert!(migration_url.contains(&migrator));
 
         #[cfg(unix)]
         {
@@ -380,6 +407,10 @@ mod tests {
         assert_eq!(read(&secrets, "db_password"), "keep-pw");
         assert_eq!(read(&secrets, "db_url"), "keep-url");
         assert_hex64(&read(&secrets, "validator_kem_secret"));
+        // A pre-split directory is reported, never half-upgraded: new role passwords would
+        // not match the roles in the existing database volume.
+        assert!(!secrets.join("db_migration_url").exists());
+        assert!(!secrets.join("db_app_password").exists());
 
         fs::write(secrets.join("validator_kem_secret"), "keep-kem").unwrap();
         generate_secrets(&secrets).unwrap();

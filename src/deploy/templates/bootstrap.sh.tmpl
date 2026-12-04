@@ -4,6 +4,11 @@
 # hard gate learned from the first live run (findings F-1..F-13 in
 # docs/audits/TESTNET-DEPLOY-2026-07-23.md).
 #
+# Database roles (gap PG-009): knishio_migrator owns the schema and runs the
+# migrations through the one-shot knishio-migrate.service (DSN in the root-only
+# /etc/knishio/migrator.env); the validator serves as knishio_app, which owns
+# nothing and cannot change audit_events.
+#
 # Run ONCE as root:  sudo bash knishio-bootstrap.sh /path/to/knishio-validator-<ver>-linux-<arch>.tar.gz
 # Idempotent-ish: existing secrets/.env/db are preserved on re-run.
 set -euo pipefail
@@ -12,45 +17,86 @@ TARBALL="${1:?usage: bootstrap.sh <tarball-path>}"
 [ -f "$TARBALL" ] || { echo "FATAL: tarball not found: $TARBALL"; exit 1; }
 DIR="$(basename "$TARBALL" .tar.gz)"
 
-echo "== PGDG PostgreSQL {{PG_MAJOR}} + pgvector (parity with the pgvector/pg{{PG_MAJOR}} compose pins) =="
+echo "== Tarball check (before any change): split-role files must be present =="
+TARLIST=$(tar tzf "$TARBALL")
+if ! grep -qE '(^|/)knishio-migrate\.service$' <<<"$TARLIST" \
+  || ! grep -qE '(^|/)postgres-init/20-grants\.sql$' <<<"$TARLIST"; then
+  echo "FATAL: this bootstrap needs a validator tarball that ships knishio-migrate.service and postgres-init/20-grants.sql (validator with --migrate-only)"
+  exit 1
+fi
+
+echo "== Runbook §3: unpack the tarball and check SHAKE256 (chain of custody) before any database change =="
+WORK=$(mktemp -d)
+tar xzf "$TARBALL" -C "$WORK"
+PKG="$WORK/$DIR"
+COMPUTED=$(python3 -c "import hashlib, sys; print(hashlib.shake_256(open(sys.argv[1],'rb').read()).hexdigest(32))" "$PKG/knishio-validator")
+echo "SHAKE256 (computed vs SHAKE256SUMS — must also match the boot journal):"
+echo "$COMPUTED"
+cat "$PKG/SHAKE256SUMS"
+grep -q "$COMPUTED" "$PKG/SHAKE256SUMS" || { echo "FATAL: SHAKE256 mismatch — tarball tampered or corrupt"; exit 1; }
+
+echo "== PostgreSQL {{PG_MAJOR}} + pgvector from PGDG =="
 apt-get update
 apt-get install -y curl ca-certificates
-install -d /usr/share/postgresql-common/pgdg
-curl -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc --fail \
-  https://www.postgresql.org/media/keys/ACCC4CF8.asc
-. /etc/os-release
-echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
-  > /etc/apt/sources.list.d/pgdg.list
-apt-get update
-apt-get install -y postgresql-{{PG_MAJOR}} postgresql-{{PG_MAJOR}}-pgvector
+# A cluster of another major keeps serving this host: installing {{PG_MAJOR}} beside it would
+# create a second, empty cluster on the next free port that nothing uses.
+OTHER_PG=""
+if command -v pg_lsclusters >/dev/null 2>&1; then
+  OTHER_PG=$(pg_lsclusters -h | awk '$1 != "{{PG_MAJOR}}" { print $1; exit }')
+fi
+if [ -n "$OTHER_PG" ]; then
+  echo "NOTE: existing PostgreSQL $OTHER_PG cluster found; not installing {{PG_MAJOR}} (see BARE-METAL-DEPLOYMENT.md §13 to upgrade)"
+else
+  install -d /usr/share/postgresql-common/pgdg
+  curl -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc --fail \
+    https://www.postgresql.org/media/keys/ACCC4CF8.asc
+  # shellcheck source=/dev/null
+  . /etc/os-release
+  echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
+    > /etc/apt/sources.list.d/pgdg.list
+  apt-get update
+  apt-get install -y postgresql-{{PG_MAJOR}} postgresql-{{PG_MAJOR}}-pgvector
+fi
 pg_lsclusters
 
-echo "== Runbook §1: knishio system user =="
+echo "== Runbook §1: system users (knishio serves, knishio-migrate runs the migrations) =="
 id knishio >/dev/null 2>&1 || \
   useradd --system --home /var/lib/knishio --shell /usr/sbin/nologin knishio
+id knishio-migrate >/dev/null 2>&1 || \
+  useradd --system --user-group --no-create-home --shell /usr/sbin/nologin knishio-migrate
 
-echo "== Runbook §2: provision database (F-13: uuid-ossp MUST be pre-created — the init migration runs it as the non-superuser app role) =="
+echo "== Runbook §2: provision database with split roles (F-13: uuid-ossp MUST be pre-created — migrations run as the non-superuser knishio_migrator) =="
 if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname='knishio'" | grep -q 1; then
-  DBPASS=$(openssl rand -hex 24)   # hex, never base64 — +/= break DSN parsing
-  sudo -u postgres psql -c "CREATE DATABASE knishio;"
-  # Pass DBPASS via environment + psql \getenv/\gexec so the password never appears in argv (PROD-009).
-  DBPASS="$DBPASS" sudo -u postgres --preserve-env=DBPASS psql -X -v ON_ERROR_STOP=1 <<'SQL'
-\getenv dbpass DBPASS
-SELECT format('CREATE USER knishio WITH PASSWORD %L', :'dbpass') \gexec
+  MIGPASS=$(openssl rand -hex 24)   # hex, never base64 — +/= break DSN parsing
+  APPPASS=$(openssl rand -hex 24)
+  sudo -u postgres psql -X -v ON_ERROR_STOP=1 -c "CREATE DATABASE knishio;"
+  # Passwords travel via environment + psql \getenv/\gexec so they never appear in argv (PROD-009).
+  # ALTER instead of CREATE covers a re-run after a partial failure (role present, database absent).
+  MIGPASS="$MIGPASS" APPPASS="$APPPASS" sudo -u postgres --preserve-env=MIGPASS,APPPASS psql -X -v ON_ERROR_STOP=1 <<'SQL'
+\getenv migpass MIGPASS
+\getenv apppass APPPASS
+SELECT format('%s ROLE knishio_migrator LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L',
+  CASE WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'knishio_migrator') THEN 'ALTER' ELSE 'CREATE' END,
+  :'migpass') \gexec
+SELECT format('%s ROLE knishio_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD %L',
+  CASE WHEN EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'knishio_app') THEN 'ALTER' ELSE 'CREATE' END,
+  :'apppass') \gexec
 SQL
-  sudo -u postgres psql -d knishio <<'SQL'
+  sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d knishio <<'SQL'
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 CREATE EXTENSION IF NOT EXISTS vector;
-GRANT CONNECT ON DATABASE knishio TO knishio;
-GRANT USAGE, CREATE ON SCHEMA public TO knishio;
-GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO knishio;
-GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO knishio;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO knishio;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO knishio;
 SQL
+  # The validator's canonical grants file (CONNECT, schema rights, default privileges of
+  # knishio_migrator for knishio_app, MAINTAIN on PostgreSQL 17+). Fed on stdin: the unpack
+  # directory is root-only, so the postgres user cannot open it by path.
+  # shellcheck disable=SC2024  # intended: root opens the file, psql reads it on stdin
+  sudo -u postgres psql -X -v ON_ERROR_STOP=1 -d knishio -f - < "$PKG/postgres-init/20-grants.sql"
 else
-  echo "database knishio already exists — preserving (password unchanged)"
-  DBPASS=""
+  echo "database knishio already exists — preserving (roles and passwords unchanged)"
+  MIGPASS=""
+  APPPASS=""
+  [ -f /etc/knishio/migrator.env ] || \
+    echo "NOTE: existing single-role database: follow BARE-METAL-DEPLOYMENT.md §2.1 (role cutover) or set DATABASE_ALLOW_SUPERUSER=true in /etc/knishio/.env"
 fi
 # HARD GATE (F-8): pgvector must exist BEFORE first boot — package missing =
 # silent no-op migration recorded applied (never re-runs); present-but-not-
@@ -60,17 +106,11 @@ VECVER=$(sudo -u postgres psql -d knishio -tAc "SELECT extversion FROM pg_extens
 case "$VECVER" in 0.[0-6].*) echo "FATAL: pgvector $VECVER < 0.7.0 (halfvec/HNSW floor)"; exit 1;; esac
 echo "pgvector extension version: $VECVER"
 
-echo "== Runbook §3: install from tarball (SHAKE256 chain-of-custody) =="
-WORK=$(mktemp -d)
-tar xzf "$TARBALL" -C "$WORK"
-cd "$WORK/$DIR"
-echo "SHAKE256 (computed vs SHAKE256SUMS — must also match the boot journal):"
-python3 -c "import hashlib; print(hashlib.shake_256(open('knishio-validator','rb').read()).hexdigest(32))"
-cat SHAKE256SUMS
-COMPUTED=$(python3 -c "import hashlib; print(hashlib.shake_256(open('knishio-validator','rb').read()).hexdigest(32))")
-grep -q "$COMPUTED" SHAKE256SUMS || { echo "FATAL: SHAKE256 mismatch — tarball tampered or corrupt"; exit 1; }
+echo "== Runbook §3: install from the checked tarball =="
+cd "$PKG"
 install -m 755 -o root -g root knishio-validator         /usr/local/bin/
 install -m 644 -o root -g root knishio-validator.service /etc/systemd/system/
+install -m 644 -o root -g root knishio-migrate.service   /etc/systemd/system/
 install -d -m 700 -o knishio -g knishio /var/lib/knishio
 install -d -m 750 -o root -g knishio /etc/knishio
 chown root:knishio /etc/knishio && chmod 750 /etc/knishio   # also on hosts where it already existed
@@ -93,7 +133,7 @@ fi
 # Hosts bootstrapped before root:knishio ownership let the knishio user replace these files;
 # /etc/knishio is root-owned from the line above, so this check cannot race. Root never
 # chowns through a link.
-for f in /etc/knishio/jwt.secret /etc/knishio/kem.secret /etc/knishio/.env; do
+for f in /etc/knishio/jwt.secret /etc/knishio/kem.secret /etc/knishio/.env /etc/knishio/migrator.env; do
   [ ! -L "$f" ] || { echo "FATAL: $f is a symbolic link — inspect /etc/knishio, then re-run"; exit 1; }
 done
 install -m 755 -o root -g root upgrade.sh health-monitor.sh /usr/local/bin/
@@ -107,7 +147,7 @@ else
   echo "NOTE: this tarball has no cargo-target-prune.sh — skipping the disk-prune timer"
 fi
 # F-1 gate: DIRECTIVE-ONLY check (comments mentioning docker are fine)
-grep -qE '^(Requires|After)=.*docker\.service' /etc/systemd/system/knishio-validator.service \
+grep -qE '^(Requires|After)=.*docker\.service' /etc/systemd/system/knishio-validator.service /etc/systemd/system/knishio-migrate.service \
   && { echo "FATAL: unit still hard-couples docker.service"; exit 1; } || true
 
 echo "== Runbook §4: secrets + env (F-10: VALIDATOR_KEM_SECRET is REQUIRED in production) =="
@@ -123,15 +163,27 @@ else
   chmod 640 /etc/knishio/jwt.secret /etc/knishio/kem.secret
 fi
 if [ ! -f /etc/knishio/.env ]; then
-  [ -n "$DBPASS" ] || { echo "FATAL: no .env yet but DB pre-existed — set DATABASE_URL manually in /etc/knishio/.env"; exit 1; }
-  cat > /etc/knishio/.env <<ENVEOF
+  [ -n "$APPPASS" ] || { echo "FATAL: no .env yet but DB pre-existed — set DATABASE_URL manually in /etc/knishio/.env"; exit 1; }
+  # Quoted heredoc: the env body is written verbatim; only the app password slot is filled.
+  cat > /etc/knishio/.env <<'ENVEOF'
 {{ENV_CONTENT}}
 ENVEOF
-  sed -i "s|__KNISHIO_DB_PASS__|${DBPASS}|" /etc/knishio/.env
+  sed -i "s|__KNISHIO_DB_PASS__|${APPPASS}|" /etc/knishio/.env
   chown root:knishio /etc/knishio/.env && chmod 640 /etc/knishio/.env
 else
   echo "/etc/knishio/.env already present — preserving (owner root:knishio, mode 640)"
   chown root:knishio /etc/knishio/.env && chmod 640 /etc/knishio/.env
+fi
+# The migrator DSN (schema owner) lives ONLY here, readable by root alone; systemd reads it
+# for knishio-migrate.service. It never goes into /etc/knishio/.env, which the server reads.
+if [ -n "$MIGPASS" ]; then
+  install -m 600 -o root -g root /dev/null /etc/knishio/migrator.env
+  printf 'KNISHIO_ENV=production\nDATABASE_MIGRATION_URL=postgres://knishio_migrator:%s@127.0.0.1:5432/knishio\n' "$MIGPASS" \
+    > /etc/knishio/migrator.env
+  chown root:root /etc/knishio/migrator.env && chmod 600 /etc/knishio/migrator.env
+elif [ -f /etc/knishio/migrator.env ]; then
+  echo "/etc/knishio/migrator.env already present — preserving (owner root:root, mode 600)"
+  chown root:root /etc/knishio/migrator.env && chmod 600 /etc/knishio/migrator.env
 fi
 # F-11: dotenvy also loads a stray .env from the CWD (/var/lib/knishio)
 [ ! -e /var/lib/knishio/.env ] || { echo "FATAL: stray /var/lib/knishio/.env"; exit 1; }
@@ -216,12 +268,17 @@ fi
 
 echo "== Runbook §7: start & verify (F-3: compare applied==expected FROM THE ENDPOINT — never hardcode the count) =="
 systemctl daemon-reload
+# Split roles: migrate as knishio_migrator first; the validator (DATABASE_SKIP_MIGRATIONS=true)
+# only verifies the schema and refuses to serve when it is not current.
+if [ -f /etc/knishio/migrator.env ]; then
+  systemctl start knishio-migrate.service || { journalctl -u knishio-migrate -n 80 --no-pager; exit 1; }
+fi
 systemctl enable --now knishio-validator
 systemctl enable --now knishio-health.timer knishio-backup-prune.timer
 # Only if the unit was written above (older tarballs ship no prune script).
 [ -f /etc/systemd/system/knishio-cargo-prune.timer ] && systemctl enable --now knishio-cargo-prune.timer || true
 READY=0
-for i in $(seq 1 40); do
+for _ in $(seq 1 40); do
   curl -fsS "http://127.0.0.1:{{SERVER_PORT}}/readyz" >/dev/null 2>&1 && { READY=1; break; }
   sleep 3
 done

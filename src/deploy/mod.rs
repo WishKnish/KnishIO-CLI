@@ -208,7 +208,7 @@ pub async fn env(
     output::info(
         "Review, then install on the server as /etc/knishio/.env (mode 640, owner root:knishio). \
          The __KNISHIO_DB_PASS__ slot is filled by the bootstrap script, which generates \
-         the DB password on-server.",
+         the knishio_app password on-server.",
     );
     Ok(())
 }
@@ -234,6 +234,39 @@ fn health_alert_env(alert_cmd: Option<&str>, ping_url: Option<&str>) -> String {
     s
 }
 
+/// PostgreSQL majors `deploy bootstrap --pg-major` accepts: 19 is the self-managed default,
+/// 18 matches the RDS pin, 16 serves hosts that have not been upgraded yet.
+pub const SUPPORTED_PG_MAJORS: [&str; 3] = ["16", "18", "19"];
+
+/// Render `knishio-bootstrap.sh`. The env body nests inside the bootstrap heredoc; its
+/// `__KNISHIO_DB_PASS__` sentinel is substituted by the script at run time (sed) with the
+/// app-role password generated on-server.
+fn bootstrap_script(
+    deploy_user: &str,
+    env_opts: &EnvOpts,
+    alert_cmd: Option<&str>,
+    ping_url: Option<&str>,
+    pg_major: &str,
+) -> Result<String> {
+    anyhow::ensure!(
+        SUPPORTED_PG_MAJORS.contains(&pg_major),
+        "--pg-major must be one of {}",
+        SUPPORTED_PG_MAJORS.join(", ")
+    );
+    let env_body = env_content(env_opts)?;
+    render(
+        include_str!("templates/bootstrap.sh.tmpl"),
+        &[
+            ("PG_MAJOR", pg_major),
+            ("DEPLOY_USER", deploy_user),
+            ("SERVER_PORT", &env_opts.port.to_string()),
+            ("ENV_CONTENT", env_body.trim_end()),
+            ("SUDOERS_CONTENT", sudoers_content(deploy_user).trim_end()),
+            ("HEALTH_ALERT_ENV", &health_alert_env(alert_cmd, ping_url)),
+        ],
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn bootstrap(
     out_dir: &Path,
@@ -245,27 +278,20 @@ pub async fn bootstrap(
     ops_bind: &str,
     alert_cmd: Option<&str>,
     ping_url: Option<&str>,
+    pg_major: &str,
 ) -> Result<()> {
-    let env_body = env_content(&EnvOpts {
-        behind_proxy,
-        cors,
-        cors_allow_any_origin,
-        port,
-        ops_bind,
-    })?;
-    // The env body nests inside the bootstrap heredoc; its __KNISHIO_DB_PASS__
-    // sentinel is substituted by the script at run time (sed) with the
-    // password generated on-server.
-    let script = render(
-        include_str!("templates/bootstrap.sh.tmpl"),
-        &[
-            ("PG_MAJOR", "16"),
-            ("DEPLOY_USER", deploy_user),
-            ("SERVER_PORT", &port.to_string()),
-            ("ENV_CONTENT", env_body.trim_end()),
-            ("SUDOERS_CONTENT", sudoers_content(deploy_user).trim_end()),
-            ("HEALTH_ALERT_ENV", &health_alert_env(alert_cmd, ping_url)),
-        ],
+    let script = bootstrap_script(
+        deploy_user,
+        &EnvOpts {
+            behind_proxy,
+            cors,
+            cors_allow_any_origin,
+            port,
+            ops_bind,
+        },
+        alert_cmd,
+        ping_url,
+        pg_major,
     )?;
     write_artifact(out_dir, "knishio-bootstrap.sh", &script, true)?;
     output::info(&format!(
@@ -533,25 +559,19 @@ mod tests {
 
     #[test]
     fn bootstrap_hard_gates_present() {
-        let env_body = env_content(&EnvOpts {
-            behind_proxy: true,
-            cors: "*",
-            cors_allow_any_origin: true,
-            port: 8080,
-            ops_bind: "127.0.0.1:9090",
-        })
-        .unwrap();
-        let s = render(
-            include_str!("templates/bootstrap.sh.tmpl"),
-            &[
-                ("PG_MAJOR", "16"),
-                ("DEPLOY_USER", "forge"),
-                ("SERVER_PORT", "8080"),
-                ("ENV_CONTENT", env_body.trim_end()),
-                ("SUDOERS_CONTENT", sudoers_content("forge").trim_end()),
-                // Empty = no alerting configured, the default shape.
-                ("HEALTH_ALERT_ENV", ""),
-            ],
+        let s = bootstrap_script(
+            "forge",
+            &EnvOpts {
+                behind_proxy: true,
+                cors: "*",
+                cors_allow_any_origin: true,
+                port: 8080,
+                ops_bind: "127.0.0.1:9090",
+            },
+            // None = no alerting configured, the default shape.
+            None,
+            None,
+            "19",
         )
         .unwrap();
         // F-13: uuid-ossp BEFORE vector, both before enable --now
@@ -569,6 +589,20 @@ mod tests {
         assert!(!s.contains("rand -base64"));
         // F-3: never hardcode the migration count
         assert!(s.contains("m.get('applied') == m.get('expected')"));
+        assert!(s.contains("apt-get install -y postgresql-19 postgresql-19-pgvector"));
+    }
+
+    #[test]
+    fn bootstrap_script_rejects_unsupported_pg_major() {
+        let opts = EnvOpts {
+            behind_proxy: true,
+            cors: "https://a.example",
+            cors_allow_any_origin: false,
+            port: 8080,
+            ops_bind: "127.0.0.1:9090",
+        };
+        let err = bootstrap_script("forge", &opts, None, None, "17").unwrap_err().to_string();
+        assert!(err.contains("--pg-major"), "{err}");
     }
 
     #[test]
