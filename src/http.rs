@@ -63,7 +63,7 @@ pub async fn ops_get(
 }
 
 /// True when `url` is `http://` to a host that is not loopback (`localhost`,
-/// `*.localhost`, `127.0.0.0/8`, `::1`, or IPv4-mapped `::ffff:127.0.0.0/8`),
+/// `localhost.`, `127.0.0.0/8`, `::1`, or IPv4-mapped `::ffff:127.0.0.0/8`),
 /// i.e. a bearer token would cross the network in clear.
 fn sends_token_in_clear(url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else {
@@ -77,12 +77,10 @@ fn sends_token_in_clear(url: &str) -> bool {
     match bare.parse::<std::net::IpAddr>() {
         Ok(ip) => !ip.to_canonical().is_loopback(),
         Err(_) => {
-            let trimmed = bare.trim_end_matches('.');
-            !trimmed.is_empty()
-                && !trimmed.eq_ignore_ascii_case("localhost")
-                && !trimmed
-                    .to_ascii_lowercase()
-                    .ends_with(".localhost")
+            let trimmed = bare.strip_suffix('.').unwrap_or(bare);
+            // `*.localhost` is not exempt: the resolver decides where it goes,
+            // and nothing guarantees it stays on this host.
+            !trimmed.eq_ignore_ascii_case("localhost")
         }
     }
 }
@@ -135,7 +133,7 @@ mod tests {
         assert!(!sends_token_in_clear("http://[::ffff:127.0.0.1]:9090/health"));
         assert!(!sends_token_in_clear("http://localhost:9090/health"));
         assert!(!sends_token_in_clear("http://localhost.:9090/health"));
-        assert!(!sends_token_in_clear("http://ops.localhost:9090/health"));
+        assert!(sends_token_in_clear("http://ops.localhost:9090/health"));
         assert!(!sends_token_in_clear("https://ops.example.com/health"));
 
         assert!(sends_token_in_clear("http://10.0.0.5:9090/health"));

@@ -140,9 +140,19 @@ pub fn env_content(opts: &EnvOpts) -> Result<String> {
             opts.ops_bind
         )
     })?;
-    if ops_addr.port() == opts.port {
+    // Refuse only when both listeners would actually share a socket: same
+    // port and either side unspecified (wildcard) or the same IP.
+    let main_ip: std::net::IpAddr = if opts.behind_proxy {
+        std::net::Ipv4Addr::LOCALHOST.into()
+    } else {
+        std::net::Ipv4Addr::UNSPECIFIED.into()
+    };
+    let ops_ip = ops_addr.ip();
+    if ops_addr.port() == opts.port
+        && (ops_ip.is_unspecified() || main_ip.is_unspecified() || ops_ip == main_ip)
+    {
         anyhow::bail!(
-            "--ops-bind '{}' port ({}) collides with --port ({}); choose a distinct ops port",
+            "--ops-bind '{}' port ({}) collides with --port ({}) on the same address; choose a distinct ops port",
             ops_bind_trimmed,
             ops_addr.port(),
             opts.port
@@ -495,6 +505,30 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(collision.contains("collides"), "{collision}");
+
+        // Same port on a different, specific IP than the proxied 127.0.0.1
+        // main listener does not share a socket: accepted.
+        let distinct_ip = env_content(&EnvOpts {
+            behind_proxy: true,
+            cors: "https://a.example",
+            cors_allow_any_origin: false,
+            port: 8080,
+            ops_bind: "10.0.0.5:8080",
+        })
+        .unwrap();
+        assert!(distinct_ip.contains("OPS_BIND_ADDR=10.0.0.5:8080"), "{distinct_ip}");
+
+        // Without --behind-proxy the main listener is 0.0.0.0: any IP collides.
+        let wildcard_main = env_content(&EnvOpts {
+            behind_proxy: false,
+            cors: "https://a.example",
+            cors_allow_any_origin: false,
+            port: 8080,
+            ops_bind: "10.0.0.5:8080",
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(wildcard_main.contains("collides"), "{wildcard_main}");
     }
 
     #[test]

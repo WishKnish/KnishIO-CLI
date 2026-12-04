@@ -189,7 +189,12 @@ and the check after `backup restore` call them through the ops URL (precedence:
 publishes on host loopback. For token mode, prefer `KNISHIO_OPS_TOKEN` over
 `--ops-token` (argv is visible in `ps` and shell history); the token is never
 read from `knishio.toml`, and the CLI warns when it would send it over plain
-`http://` to a non-loopback host. `/healthz` and `/readyz` stay public.
+`http://` to a non-loopback host (loopback = `127.0.0.0/8`, `::1`,
+`localhost`, `localhost.`; `*.localhost` names warn). `/healthz` and `/readyz`
+stay public. `deploy env` / `deploy bootstrap --ops-bind` is refused only when
+it would share a socket with the main listener: same port and either address
+unspecified or equal (the main listener is `127.0.0.1` with `--behind-proxy`,
+`0.0.0.0` otherwise).
 
 ## Deployment orchestration
 

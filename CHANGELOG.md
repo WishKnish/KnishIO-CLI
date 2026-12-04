@@ -8,12 +8,16 @@
   (falling back to `--url`), and send `--ops-token` / `KNISHIO_OPS_TOKEN` as a
   bearer token when set. Prefer the environment variable; the token is never
   read from `knishio.toml`. A token sent over plain `http://` to a non-loopback
-  host prints a warning (recognizing IPv4-mapped loopback `::ffff:127.0.0.0/8`,
-  `localhost.`, and `*.localhost`). `knishio init` writes
+  host prints a warning (loopback = `127.0.0.0/8`, `::1`, IPv4-mapped
+  `::ffff:127.0.0.0/8`, `localhost` and `localhost.`; `*.localhost` names
+  warn, since the resolver decides where they go). `knishio init` writes
   `ops_url = "http://127.0.0.1:9090"`.
 - **`deploy env` / `deploy bootstrap`: `--ops-bind`** (default `127.0.0.1:9090`)
-  sets `OPS_BIND_ADDR` and validates it as a `SocketAddr` whose port does not
-  collide with `--port`. **`--cors-allow-any-origin` is now required for
+  sets `OPS_BIND_ADDR` and validates it as a `SocketAddr`. It is refused when
+  it would share a socket with the main listener: same port as `--port` and
+  either address unspecified or equal (main = `127.0.0.1` with
+  `--behind-proxy`, else `0.0.0.0`), so `--behind-proxy --ops-bind
+  10.0.0.5:8080` is accepted. **`--cors-allow-any-origin` is now required for
   `--cors '*'`**, and empty `--cors ""` is rejected unless explicitly opted in;
   pass explicit origins to keep CORS restricted. `nginx-generic.conf.tmpl`
   places comments on separate lines above dotenv assignments and includes
