@@ -46,6 +46,11 @@ pub struct DeployConfig {
     pub arch: Option<String>,
     /// Default remote staging directory for `deploy ship`.
     pub staging_dir: Option<String>,
+    /// The `--host` runs a `knishio bundle` system-mode install: database-side
+    /// commands use its admin psql (`sudo -n -u knishio-pg /opt/knishio/current/pgsql/bin/psql`).
+    pub bundle: bool,
+    /// PostgreSQL port of that bundle (default 55432).
+    pub pg_port: Option<u16>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -126,9 +131,11 @@ pub struct DatabaseConfig {
     pub user: String,
     pub name: String,
     /// How database-side commands reach Postgres. `auto` keeps the probe
-    /// (docker container, then `sudo -u postgres psql`); `direct` runs plain
-    /// `psql` with the libpq env (PGHOST/PGPORT/PGUSER/PGPASSFILE) for a
-    /// Postgres the operator runs unprivileged. Env: `KNISHIO_DB_TRANSPORT`.
+    /// (a `knishio bundle` system install, docker container, then
+    /// `sudo -u postgres psql`); `direct` runs plain `psql` with the libpq env
+    /// (PGHOST/PGPORT/PGUSER/PGPASSFILE) for a Postgres the operator runs
+    /// unprivileged; `bundle` uses the admin psql of the running `knishio bundle`.
+    /// Env: `KNISHIO_DB_TRANSPORT`.
     pub transport: DbTransport,
 }
 
@@ -139,15 +146,18 @@ pub enum DbTransport {
     #[default]
     Auto,
     Direct,
+    Bundle,
 }
 
 impl DbTransport {
-    /// `"auto"` | `"direct"`, case-insensitive; anything else is `None`.
+    /// `"auto"` | `"direct"` | `"bundle"`, case-insensitive; anything else is `None`.
     pub fn parse(s: &str) -> Option<Self> {
         if s.eq_ignore_ascii_case("auto") {
             Some(DbTransport::Auto)
         } else if s.eq_ignore_ascii_case("direct") {
             Some(DbTransport::Direct)
+        } else if s.eq_ignore_ascii_case("bundle") {
+            Some(DbTransport::Bundle)
         } else {
             None
         }
@@ -327,7 +337,7 @@ impl Config {
             match DbTransport::parse(&val) {
                 Some(t) => self.database.transport = t,
                 None => output::warn(&format!(
-                    "KNISHIO_DB_TRANSPORT={val:?} is not \"auto\" or \"direct\" — ignored"
+                    "KNISHIO_DB_TRANSPORT={val:?} is not \"auto\", \"direct\" or \"bundle\" — ignored"
                 )),
             }
         }
@@ -473,6 +483,7 @@ mod tests {
         assert_eq!(DbTransport::parse("DIRECT"), Some(DbTransport::Direct));
         assert_eq!(DbTransport::parse("auto"), Some(DbTransport::Auto));
         assert_eq!(DbTransport::parse("ssh"), None);
+        assert_eq!(DbTransport::parse("Bundle"), Some(DbTransport::Bundle));
     }
 
     #[test]

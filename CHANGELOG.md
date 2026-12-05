@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- **`knishio bundle`: install and run the self-contained validator bundle**
+  (validator + this CLI + relocatable PostgreSQL 19 + pgvector). `init`
+  provisions the bundled database with split roles and no superuser password
+  (peer authentication for the cluster's OS user), or checks an external one
+  (`--db-url-file` + `--migration-url-file`), runs the migrations as the schema
+  owner and starts the validator. User mode (`start`, `stop`, `status
+  [--json]`, `psql`) runs everything as one unprivileged account; system mode
+  (`init --system --from <tarball>`, root) installs immutable releases under
+  `/opt/knishio/releases/<id>` with `current`/`previous` symlinks, systemd
+  units (`knishio-postgres`, `knishio-validator`, one-shot `knishio-migrate`,
+  health and nightly backup timers), `/usr/local/bin/knishio` and a pinned
+  sudoers drop-in. `inspect` verifies a tarball against its manifest and
+  `SHAKE256SUMS` without privileges. `upgrade [--check] [--skip-backup]` /
+  `--rollback` ports the bare-metal `upgrade.sh` gates (migration and config
+  pre-flight, backup, switch, `knishio-migrate`, readiness on the bundle's
+  commit) and rolls back by itself, undoing that run's migrations with the
+  shipped `.down.sql` scripts. `backup [--prune]` / `restore <dump> --yes`
+  write and check `pg_dump -Fc` dumps with a SHAKE256 sidecar. `deploy --host`
+  sends a bundle over ssh to `receive`, the forced command of a CI deploy key
+  that accepts only `upgrade <hash>`, `check <hash>`, `rollback` and `status`.
+- `deploy ship` hashes the tarball while streaming it instead of reading it
+  into memory.
 - **Breaking: `deploy bootstrap` provisions split database roles (PG-009).**
   A fresh database gets `knishio_migrator` (owns the schema, runs the
   migrations through the one-shot `knishio-migrate.service`, DSN in the

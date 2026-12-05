@@ -244,6 +244,85 @@ from the tarball's `postgres-init/20-grants.sql`. An existing database is left
 as it is; a single-role host is pointed at the role cutover (§2.1 of the
 runbook) or at `DATABASE_ALLOW_SUPERUSER=true` as a break-glass setting.
 
+## `knishio bundle` — self-contained validator bundle
+
+A bundle is one tarball, `knishio-bundle-<version>-<commit12>-linux-<amd64|arm64>.tar.gz`,
+holding the validator, this CLI, a relocatable PostgreSQL 19 with pgvector and
+uuid-ossp, the grants file, the migration rollback scripts and the health
+monitor, plus `manifest.json` and `SHAKE256SUMS`. It needs glibc 2.35 or newer
+(Ubuntu 22.04 / Debian 12) and the host's `libssl3 zlib1g liblz4-1 libuuid1`.
+The validator repo builds it with `make package-bundle`.
+
+Two modes:
+
+| | System mode (root, systemd) | User mode (one unprivileged account) |
+|---|---|---|
+| Release | `/opt/knishio/releases/<id>`, `current` / `previous` symlinks | the unpacked bundle |
+| Config and secrets | `/etc/knishio` (`bundle.toml`, `knishio.env`, secret files root:knishio 0640, `migrator.env` root 0600) | `<state>/` (default `<bundle>/var`, or `--state-dir` / `KNISHIO_BUNDLE_STATE`) |
+| Database | `/var/lib/knishio-pg/data` as `knishio-pg`, socket `/run/knishio-pg` | `<state>/pgdata` |
+| Processes | `knishio-postgres`, `knishio-validator` units (`knishio-migrate` one-shot, health and backup timers) | started by `knishio bundle start` |
+| Upgrades | `knishio bundle upgrade` | none (unpack a new bundle) |
+
+The bundled PostgreSQL has no superuser password: admin access is peer
+authentication on the Unix socket for the cluster's OS user. The validator
+serves as `knishio_app` with `DATABASE_SKIP_MIGRATIONS=true`; migrations run
+as `knishio_migrator` (`--migrate-only`). An external database is used with
+`--db-url-file` (serving DSN) and `--migration-url-file` (schema owner DSN).
+
+```bash
+# Inspect a bundle (no privileges): verifies every file against SHAKE256SUMS
+knishio bundle inspect knishio-bundle-0.10.4-0123456789ab-linux-amd64.tar.gz
+
+# User mode, from the unpacked bundle
+bin/knishio bundle init            # provision, migrate, start; prints READY …
+bin/knishio bundle status [--json] # exit 0 only when ready with all migrations applied
+bin/knishio bundle stop
+bin/knishio bundle start
+bin/knishio bundle psql -- -c 'select count(*) from molecules'
+
+# System mode, as root (install the bundle's bin/knishio as /usr/local/bin/knishio first)
+knishio bundle init --system --from <tarball> --cors https://app.example.com --behind-proxy \
+  --operator-user forge --deploy-key-file ci.pub
+knishio bundle backup [--prune]                # /var/backups/knishio/knishio-<UTC>.dump + .shake256
+knishio bundle restore <dump> --yes            # bundled database only
+knishio bundle upgrade --check <tarball>       # verify and pre-flight only: CHECK-OK <id>
+knishio bundle upgrade <tarball>               # backup, switch, migrate, start, wait ready
+knishio bundle upgrade --rollback              # back to the previous release
+```
+
+`upgrade` refuses before changing anything (message ending "Nothing was
+changed.") when the tarball fails verification (unlisted file, digest
+mismatch, wrong architecture, newer glibc floor, unknown bundle format), when
+the new validator would not start on the database (migration recorded as
+failed, applied but missing from the new binary, or edited after it was
+applied), when it lacks `--migrate-only`, or when its `--check-config` refuses
+`/etc/knishio/knishio.env`. Root never runs code from the new bundle: `tar`
+and `--print-migrations` run as `nobody`, `--check-config` runs as `knishio`
+in a sandboxed transient unit. When the migrations or readiness fail it rolls
+back by itself: the migrations applied in that run are undone with the
+bundle's `share/rollback/*.down.sql` and the previous release is started
+again. Without a rollback script the validator stays stopped and the message
+names the `knishio bundle restore … --yes` command for the pre-upgrade dump.
+
+**CI deploy.** `init --system --deploy-key-file <pub>` lets one key run only
+`knishio bundle receive` as `knishio-deploy`
+(`restrict,command="/usr/local/bin/knishio bundle receive"`), and the sudoers
+drop-in `/etc/sudoers.d/knishio-bundle` lets that account run exactly
+`/usr/local/bin/knishio bundle upgrade [--check] /var/lib/knishio-deploy/incoming/bundle.tar.gz`
+and `… upgrade --rollback` as root. From CI:
+
+```bash
+knishio bundle deploy --host knishio-deploy@validator.example.com <tarball>            # prints the ssh command
+knishio bundle deploy --host knishio-deploy@validator.example.com <tarball> --execute  # sends it
+knishio bundle deploy --host knishio-deploy@validator.example.com --rollback --execute
+```
+
+`deploy` streams the tarball to `ssh … "upgrade <shake256>"`; `receive`
+accepts only `upgrade <hash>`, `check <hash>`, `rollback` and `status`
+(anything else: `RECEIVE-REFUSED unknown command`, exit 2), stores at most
+1 GiB, refuses a digest that does not match (`RECEIVE-REFUSED hash
+mismatch`), and exits with the upgrade's code.
+
 ## Targets and safety
 
 Every command prints a `TARGET:` banner naming exactly where its effects land

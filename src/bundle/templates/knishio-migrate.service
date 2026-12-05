@@ -1,0 +1,56 @@
+# managed-by: knishio bundle
+# One-shot schema migrations (system mode). Written by
+# `knishio bundle init --system` from the validator's
+# deploy/knishio-migrate.service. `knishio bundle upgrade` starts it between
+# stopping and starting the validator. It has no [Install] section, so it never
+# runs at boot by itself.
+#
+# /etc/knishio/migrator.env (root:root 0600) holds KNISHIO_ENV=production and
+# DATABASE_MIGRATION_URL for the schema owner role (knishio_migrator). systemd
+# reads EnvironmentFile= as root before switching to User=, so the file never
+# has to be readable by knishio-migrate, and the serving unit never sees it.
+#
+# Exit codes of --migrate-only: 0 migrated or nothing to do; 2 configuration
+# refused (nothing attempted); 1 connection or migration failure.
+
+[Unit]
+Description=KnishIO Validator schema migrations (one-shot, started by knishio bundle upgrade)
+Documentation=https://github.com/wishknish/knishio
+After={{AFTER}}
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=knishio-migrate
+Group=knishio-migrate
+WorkingDirectory=/
+EnvironmentFile=/etc/knishio/migrator.env
+ExecStart=/opt/knishio/current/bin/{{VALIDATOR_BIN}} --migrate-only
+
+# Migrations set statement_timeout to 600s per statement; a long index build
+# must not hit the 90 s systemd default start timeout.
+TimeoutStartSec=1800
+
+# Sandbox: the validator unit's hardening without ReadWritePaths. The
+# migration run writes only through the network (postgres) and to
+# stdout/stderr (captured by journald).
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077

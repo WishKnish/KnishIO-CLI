@@ -5,28 +5,8 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 use super::ssh::SshHost;
+use crate::bundle::release::shake256_file;
 use crate::output;
-
-/// Compute the tarball's inner binary hash locally is not possible without
-/// unpacking; the custody chain instead verifies the SHIPPED FILE hash
-/// (local sha of the tarball vs remote sha), and the bootstrap re-verifies
-/// the inner binary against SHAKE256SUMS at install time.
-fn local_shake256(path: &Path) -> Result<String> {
-    let bytes = std::fs::read(path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
-    Ok(shake256_hex(&bytes))
-}
-
-/// SHAKE256 with a 32-byte output, hex-encoded: the same construction as the
-/// remote side's `hashlib.shake_256(...).hexdigest(32)`.
-fn shake256_hex(bytes: &[u8]) -> String {
-    use shake::{ExtendableOutput, Update, XofReader};
-    let mut hasher = shake::Shake256::default();
-    hasher.update(bytes);
-    let mut out = [0u8; 32];
-    hasher.finalize_xof().read(&mut out);
-    hex::encode(out)
-}
 
 /// The remote SHAKE256 command, used by BOTH artifact mode (printed) and
 /// `--execute` (run) so the two can never drift.
@@ -76,7 +56,9 @@ pub async fn ship(
         .and_then(|n| n.to_str())
         .context("tarball has no file name")?
         .to_string();
-    let local_hash = local_shake256(&tarball)?;
+    // The shipped file's own digest (streamed): the bootstrap re-verifies the
+    // inner binary against SHAKE256SUMS at install time.
+    let local_hash = shake256_file(&tarball)?;
     let remote_path = format!("{}/{}", dest_dir.trim_end_matches('/'), fname);
 
     output::info(&format!(
@@ -154,13 +136,16 @@ mod tests {
     /// custody check. Vectors from Python's hashlib.
     #[test]
     fn shake256_hex_matches_hashlib() {
-        assert_eq!(
-            shake256_hex(b""),
-            "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f"
-        );
-        assert_eq!(
-            shake256_hex(b"abc"),
-            "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739"
-        );
+        let dir = std::env::temp_dir().join(format!("knishio-ship-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (bytes, want) in [
+            (&b""[..], "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f"),
+            (&b"abc"[..], "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739"),
+        ] {
+            let f = dir.join("v");
+            std::fs::write(&f, bytes).unwrap();
+            assert_eq!(shake256_file(&f).unwrap(), want);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

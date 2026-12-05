@@ -1,0 +1,8 @@
+# managed-by: knishio bundle
+[Unit]
+Description=KnishIO readiness probe every 2 minutes
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,73 @@
+# managed-by: knishio bundle
+# The validator (system mode). Written by `knishio bundle init --system` from
+# the validator's deploy/knishio-validator.service; the binary comes from the
+# current release, the environment from /etc/knishio/knishio.env (serving role,
+# DATABASE_SKIP_MIGRATIONS=true; migrations run in knishio-migrate.service).
+
+[Unit]
+Description=KnishIO Validator
+Documentation=https://github.com/wishknish/knishio
+After={{AFTER}}
+Wants={{WANTS}}
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=knishio
+Group=knishio
+WorkingDirectory=/
+EnvironmentFile=/etc/knishio/knishio.env
+ExecStart=/opt/knishio/current/bin/{{VALIDATOR_BIN}}
+
+# The release binary is built with `panic = "unwind"`. A panic in a request
+# task is contained (CatchPanicLayer answers 500; a panicking WOTS+ pool job
+# rejects that verification) and supervise()d background workers restart
+# in-process with backoff (knishio_worker_restarts_total). A panic in an
+# unsupervised long-lived worker (P2P workers, osmosis, audit drain) exits
+# the process with code 70; Restart=on-failure brings the node back up from
+# known-good state, as it does for any other non-zero exit.
+Restart=on-failure
+RestartSec=5s
+
+# Ensure graceful shutdown — SIGTERM propagates to the main process so
+# it can drain in-flight requests (up to 30s TLS drain + 5s audit + 5s OTel = 40s)
+# and close DB connections cleanly without SIGKILL.
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=45s
+
+# Sandbox hardening. Audited against what the validator actually does
+# at runtime: reads /etc/knishio/knishio.env and the secret files it names +
+# operator-supplied cert paths + optional GGUF model paths (when built with
+# --features llama-cpp); writes only via network (postgres) and to
+# stdout/stderr (captured by journald). No filesystem state outside
+# /var/lib/knishio.
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/knishio
+ProtectProc=invisible
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+# Resource limits. Adjust for production scale; these are conservative
+# starting points for a single-node validator.
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

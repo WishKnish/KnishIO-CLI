@@ -1,0 +1,12 @@
+# managed-by: knishio bundle
+[Unit]
+Description=KnishIO readiness probe (one-shot)
+[Service]
+Type=oneshot
+User=knishio
+Group=knishio
+Environment=URL={{READYZ_URL}}
+# STATE_DIR holds the consecutive-failure count. Each timer firing is a fresh process, so
+# without a persisted count FAIL_THRESHOLD cannot apply and every single blip alerts.
+Environment=STATE_DIR=/var/lib/knishio
+{{HEALTH_ALERT_ENV}}ExecStart=/usr/local/bin/health-monitor.sh --once

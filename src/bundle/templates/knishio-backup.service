@@ -1,0 +1,7 @@
+# managed-by: knishio bundle
+[Unit]
+Description=KnishIO nightly database backup (pg_dump -Fc, keeps 7 newest and 14 days)
+After={{AFTER}}
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/knishio bundle backup --prune

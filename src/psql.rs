@@ -20,6 +20,7 @@
 //! shell-quoting entirely for the ssh case and keeps one code path.
 
 use anyhow::{Context, Result};
+use std::path::Path;
 use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -57,6 +58,11 @@ pub enum PsqlTransport {
     /// no root access. Opt-in only (`KNISHIO_DB_TRANSPORT=direct`); never probed.
     /// `host` is `PGHOST` as seen at resolve time, kept so [`is_local`] stays pure.
     Direct { db: String, host: Option<String> },
+    /// The admin psql of a `knishio bundle` install: `argv_prefix` is the full command
+    /// up to (not including) `-d <db>` — `[sudo -n -u <pg_os_user> | setpriv …]
+    /// <release>/pgsql/bin/psql -h <socket dir> -p <pg_port> -U postgres`, behind
+    /// `ssh … <host>` when `host` is set (`--host` with `[deploy] bundle = true`).
+    Bundle { argv_prefix: Vec<String>, db: String, host: Option<String> },
 }
 
 /// Which local psql mechanism is usable, as observed on this machine.
@@ -107,22 +113,63 @@ impl PsqlTransport {
     /// neither `--host` nor `--local`, refuse — the URL *looks* like the
     /// target but psql-side admin cannot travel over it.
     pub fn resolve(cfg: &Config, host: Option<&str>, local: bool) -> Result<Self> {
-        Self::resolve_with_probe(cfg, host, local, || {
-            Self::probe_local_caps(&cfg.docker.postgres_container, &cfg.database.name)
-        })
+        Self::resolve_with_probes(
+            cfg,
+            host,
+            local,
+            || Path::new(crate::bundle::layout::SYSTEM_STATE_FILE).exists(),
+            || crate::bundle::run::local_transport(&cfg.database.name),
+            || Self::probe_local_caps(&cfg.docker.postgres_container, &cfg.database.name),
+        )
     }
 
     /// [`resolve`] with the local-capability probe injected, so the flag/URL
     /// decision table is testable without Docker or Postgres. The probe runs only
     /// when the local path is actually taken — never for `--host` or the CLI-2
-    /// refusal — matching the production order.
+    /// refusal — matching the production order. No bundle install is assumed.
+    #[cfg(test)]
     pub fn resolve_with_probe(
         cfg: &Config,
         host: Option<&str>,
         local: bool,
         probe: impl FnOnce() -> LocalCapabilities,
     ) -> Result<Self> {
+        Self::resolve_with_probes(
+            cfg,
+            host,
+            local,
+            || false,
+            || anyhow::bail!("no knishio bundle install on this machine"),
+            probe,
+        )
+    }
+
+    /// [`resolve_with_probe`] with the bundle detection injected too:
+    /// `system_state_exists` reports whether `/etc/knishio/bundle.toml` exists and
+    /// `bundle_local` builds this machine's `Bundle` transport. A bundle is chosen
+    /// (before the Docker probe) for `transport = "bundle"`, or for `auto` when the
+    /// system state file exists.
+    pub fn resolve_with_probes(
+        cfg: &Config,
+        host: Option<&str>,
+        local: bool,
+        system_state_exists: impl FnOnce() -> bool,
+        bundle_local: impl FnOnce() -> Result<Self>,
+        probe: impl FnOnce() -> LocalCapabilities,
+    ) -> Result<Self> {
         if let Some(h) = host {
+            if cfg.deploy.bundle {
+                let ssh = std::env::var("KNISHIO_SSH_BIN").unwrap_or_else(|_| "ssh".to_string());
+                return Ok(PsqlTransport::Bundle {
+                    argv_prefix: crate::bundle::pg::ssh_admin_prefix(
+                        &ssh,
+                        h,
+                        cfg.deploy.pg_port.unwrap_or(crate::bundle::pg::DEFAULT_PG_PORT),
+                    ),
+                    db: cfg.database.name.clone(),
+                    host: Some(h.to_string()),
+                });
+            }
             return Ok(PsqlTransport::Ssh {
                 host: h.to_string(),
                 db: cfg.database.name.clone(),
@@ -145,6 +192,11 @@ impl PsqlTransport {
                 db: cfg.database.name.clone(),
                 host: std::env::var("PGHOST").ok().filter(|h| !h.is_empty()),
             });
+        }
+        if cfg.database.transport == DbTransport::Bundle
+            || (cfg.database.transport == DbTransport::Auto && system_state_exists())
+        {
+            return bundle_local();
         }
         let caps = probe();
         select_local(
@@ -221,6 +273,10 @@ impl PsqlTransport {
                 "direct://{} (psql via libpq env — no sudo)",
                 host.as_deref().unwrap_or("local socket")
             ),
+            PsqlTransport::Bundle { argv_prefix, host, .. } => match host {
+                Some(h) => format!("ssh://{} (knishio bundle admin psql)", h),
+                None => format!("bundle://local ({})", argv_prefix.join(" ")),
+            },
         }
     }
 
@@ -235,6 +291,7 @@ impl PsqlTransport {
             PsqlTransport::DockerExec { .. } | PsqlTransport::LocalPsql { .. } => true,
             PsqlTransport::Ssh { .. } => false,
             PsqlTransport::Direct { host, .. } => direct_host_is_local(host.as_deref()),
+            PsqlTransport::Bundle { host, .. } => host.is_none(),
         }
     }
 
@@ -262,6 +319,8 @@ impl PsqlTransport {
                 PsqlTransport::Direct { .. } => {
                     "Failed to spawn psql — is the PostgreSQL client on PATH?"
                 }
+                PsqlTransport::Bundle { host: Some(_), .. } => "Failed to spawn ssh — is it installed?",
+                PsqlTransport::Bundle { host: None, .. } => "Failed to spawn the bundle's psql",
             })?;
 
         child
@@ -295,6 +354,16 @@ impl PsqlTransport {
             } else if stderr.contains("connection refused") || stderr.contains("could not connect")
             {
                 anyhow::bail!("Cannot connect to database — is the stack running?");
+            } else if matches!(self, PsqlTransport::Bundle { .. })
+                && (stderr.contains("Permission denied")
+                    || stderr.contains("a password is required")
+                    || stderr.contains("sudo:")
+                    || stderr.contains("setpriv:"))
+            {
+                anyhow::bail!(
+                    "The bundle's admin psql was refused: run as root, as the cluster's OS user, \
+                     or as the --operator-user given to `knishio bundle init --system`."
+                );
             } else if stderr.contains("Permission denied")
                 || stderr.contains("a password is required")
                 || stderr.contains("sudo:")
@@ -316,7 +385,8 @@ impl PsqlTransport {
             PsqlTransport::DockerExec { db, .. }
             | PsqlTransport::Ssh { db, .. }
             | PsqlTransport::LocalPsql { db }
-            | PsqlTransport::Direct { db, .. } => db,
+            | PsqlTransport::Direct { db, .. }
+            | PsqlTransport::Bundle { db, .. } => db,
         }
     }
 
@@ -351,6 +421,11 @@ impl PsqlTransport {
                 "psql".into(),
                 owned(&["-d", db, "-q", "-t", "-A", "-f", "-"]),
             ),
+            PsqlTransport::Bundle { argv_prefix, .. } => {
+                let mut args = argv_prefix[1..].to_vec();
+                args.extend(owned(&["-d", db, "-q", "-t", "-A", "-f", "-"]));
+                (argv_prefix[0].clone(), args)
+            }
         }
     }
 
@@ -386,6 +461,18 @@ impl PsqlTransport {
                 "pg_dump".into(),
                 owned(&["-d", db, "--no-owner", "--no-acl"]),
             ),
+            // The same prefix with the release's pg_dump in place of its psql.
+            PsqlTransport::Bundle { argv_prefix, db, .. } => {
+                let mut argv: Vec<String> = argv_prefix
+                    .iter()
+                    .map(|a| match a.strip_suffix("/psql") {
+                        Some(dir) => format!("{dir}/pg_dump"),
+                        None => a.clone(),
+                    })
+                    .collect();
+                argv.extend(owned(&["-d", db, "--no-owner", "--no-acl"]));
+                (argv.remove(0), argv)
+            }
         }
     }
 
@@ -403,6 +490,12 @@ impl PsqlTransport {
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             if stderr.contains("a password is required") || stderr.contains("sudo:") {
+                if matches!(self, PsqlTransport::Bundle { .. }) {
+                    anyhow::bail!(
+                        "pg_dump refused: run as root, as the cluster's OS user, or as the \
+                         --operator-user given to `knishio bundle init --system`."
+                    );
+                }
                 anyhow::bail!(
                     "pg_dump refused: the sudoers grant for `sudo -u postgres pg_dump` is \
                      missing on this host. It is installed by `knishio deploy bootstrap` \
@@ -430,7 +523,8 @@ impl PsqlTransport {
             PsqlTransport::DockerExec { db: d, .. }
             | PsqlTransport::Ssh { db: d, .. }
             | PsqlTransport::LocalPsql { db: d }
-            | PsqlTransport::Direct { db: d, .. } => *d = db.to_string(),
+            | PsqlTransport::Direct { db: d, .. }
+            | PsqlTransport::Bundle { db: d, .. } => *d = db.to_string(),
         }
         t
     }
@@ -624,6 +718,143 @@ mod tests {
 
         // --host still wins over direct.
         let t = PsqlTransport::resolve_with_probe(&cfg, Some("forge@h"), false, no_probe).unwrap();
+        assert!(matches!(t, PsqlTransport::Ssh { .. }), "got {t:?}");
+    }
+
+    /// The bundle transport's exact command lines: user mode, system mode as root
+    /// (setpriv) and as an operator (sudo to the cluster user), and over ssh.
+    #[test]
+    fn bundle_transport_argv() {
+        use crate::bundle::pg::{admin_prefix, ssh_admin_prefix, Caller};
+        let sv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let conn = ["-h", "/run/knishio-pg", "-p", "55432", "-U", "postgres"];
+        let bin = Path::new("/opt/knishio/current/pgsql/bin");
+        let sock = Path::new("/run/knishio-pg");
+        let tail = ["-d", "knishio", "-q", "-t", "-A", "-f", "-"];
+
+        // User mode: the bundle's own psql, no privilege change.
+        let user = PsqlTransport::Bundle {
+            argv_prefix: admin_prefix(&Caller::PgUser, Path::new("/k/pgsql/bin"), "psql", Path::new("/k/var/run"), 55432, "me"),
+            db: "knishio".into(),
+            host: None,
+        };
+        let (p, a) = user.psql_stdin_argv("knishio");
+        assert_eq!(p, "/k/pgsql/bin/psql");
+        let mut want = sv(&["-h", "/k/var/run", "-p", "55432", "-U", "postgres"]);
+        want.extend(sv(&tail));
+        assert_eq!(a, want);
+        assert!(user.is_local());
+        let (p, a) = user.pg_dump_argv();
+        assert_eq!(p, "/k/pgsql/bin/pg_dump");
+        assert_eq!(a.last().map(String::as_str), Some("--no-acl"));
+        assert_eq!(user.with_db("postgres").db_name(), "postgres");
+
+        // System mode as root: setpriv to the cluster user's ids.
+        let root = PsqlTransport::Bundle {
+            argv_prefix: admin_prefix(&Caller::Root { uid: 998, gid: 997 }, bin, "psql", sock, 55432, "knishio-pg"),
+            db: "knishio".into(),
+            host: None,
+        };
+        let (p, a) = root.psql_stdin_argv("knishio");
+        assert_eq!(p, "setpriv");
+        let mut want = sv(&["--reuid=998", "--regid=997", "--init-groups", "--no-new-privs", "--", "/opt/knishio/current/pgsql/bin/psql"]);
+        want.extend(sv(&conn));
+        want.extend(sv(&tail));
+        assert_eq!(a, want);
+
+        // System mode as the operator: exactly the sudoers-pinned binary path.
+        let op = PsqlTransport::Bundle {
+            argv_prefix: admin_prefix(&Caller::Other, bin, "psql", sock, 55432, "knishio-pg"),
+            db: "knishio".into(),
+            host: None,
+        };
+        let (p, a) = op.psql_stdin_argv("knishio");
+        assert_eq!(p, "sudo");
+        let mut want = sv(&["-n", "-u", "knishio-pg", "/opt/knishio/current/pgsql/bin/psql"]);
+        want.extend(sv(&conn));
+        want.extend(sv(&tail));
+        assert_eq!(a, want);
+        let (p, a) = op.pg_dump_argv();
+        assert_eq!(p, "sudo");
+        assert_eq!(a[3], "/opt/knishio/current/pgsql/bin/pg_dump");
+
+        // Over ssh: the system-mode command behind ssh, never prompting.
+        let ssh = PsqlTransport::Bundle {
+            argv_prefix: ssh_admin_prefix("ssh", "forge@h", 55432),
+            db: "knishio".into(),
+            host: Some("forge@h".into()),
+        };
+        let (p, a) = ssh.psql_stdin_argv("knishio");
+        assert_eq!(p, "ssh");
+        let mut want = sv(&["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "forge@h", "sudo", "-n", "-u", "knishio-pg", "/opt/knishio/current/pgsql/bin/psql"]);
+        want.extend(sv(&conn));
+        want.extend(sv(&tail));
+        assert_eq!(a, want);
+        assert!(!ssh.is_local());
+        assert!(ssh.describe().contains("ssh://forge@h"));
+    }
+
+    /// The bundle is chosen before the Docker probe when the system state file exists
+    /// (auto) or `transport = "bundle"`; never past the CLI-2 guard or over `direct`.
+    #[test]
+    fn resolve_prefers_bundle_when_state_file_exists() {
+        fn no_probe() -> LocalCapabilities {
+            panic!("the docker/sudo probe must not run when a bundle is selected")
+        }
+        let fake = || {
+            Ok(PsqlTransport::Bundle {
+                argv_prefix: vec!["/b/pgsql/bin/psql".into()],
+                db: "knishio".into(),
+                host: None,
+            })
+        };
+        let mut cfg = Config::default();
+
+        // auto + state file → Bundle, without probing Docker.
+        let t = PsqlTransport::resolve_with_probes(&cfg, None, false, || true, fake, no_probe).unwrap();
+        assert!(matches!(t, PsqlTransport::Bundle { host: None, .. }), "got {t:?}");
+
+        // auto, no state file → the existing probe path.
+        let t = PsqlTransport::resolve_with_probes(
+            &cfg,
+            None,
+            false,
+            || false,
+            || panic!("bundle_local must not run"),
+            || caps(true, true, false),
+        )
+        .unwrap();
+        assert!(matches!(t, PsqlTransport::DockerExec { .. }), "got {t:?}");
+
+        // Explicit transport = "bundle" without a system state file (user mode, kit).
+        cfg.database.transport = DbTransport::Bundle;
+        let t = PsqlTransport::resolve_with_probes(&cfg, None, false, || false, fake, no_probe).unwrap();
+        assert!(matches!(t, PsqlTransport::Bundle { .. }), "got {t:?}");
+
+        // Explicit direct wins over a present state file.
+        cfg.database.transport = DbTransport::Direct;
+        let t = PsqlTransport::resolve_with_probes(&cfg, None, false, || true, fake, no_probe).unwrap();
+        assert!(matches!(t, PsqlTransport::Direct { .. }), "got {t:?}");
+
+        // The CLI-2 guard still applies.
+        cfg.database.transport = DbTransport::Auto;
+        cfg.validator.url = "https://testnet.knish.io".into();
+        assert!(PsqlTransport::resolve_with_probes(&cfg, None, false, || true, fake, no_probe).is_err());
+
+        // --host with [deploy] bundle = true → the bundle over ssh, on the configured port.
+        cfg.deploy.bundle = true;
+        cfg.deploy.pg_port = Some(55433);
+        let t = PsqlTransport::resolve_with_probes(&cfg, Some("forge@h"), false, || panic!("no local check"), fake, no_probe).unwrap();
+        match &t {
+            PsqlTransport::Bundle { argv_prefix, host, .. } => {
+                assert_eq!(host.as_deref(), Some("forge@h"));
+                assert!(argv_prefix.windows(2).any(|w| w == ["-p", "55433"]), "{argv_prefix:?}");
+            }
+            other => panic!("got {other:?}"),
+        }
+        // Without it, --host stays the legacy ssh transport.
+        cfg.deploy.bundle = false;
+        let t = PsqlTransport::resolve_with_probes(&cfg, Some("forge@h"), false, || false, fake, no_probe).unwrap();
         assert!(matches!(t, PsqlTransport::Ssh { .. }), "got {t:?}");
     }
 

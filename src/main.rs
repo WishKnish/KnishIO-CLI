@@ -70,6 +70,7 @@ mod ai;
 mod audit;
 mod backup;
 mod bench;
+mod bundle;
 mod cell;
 mod config;
 mod deploy;
@@ -517,6 +518,14 @@ enum Commands {
         /// instead of packaging.
         #[arg(long, conflicts_with = "target")]
         clean: bool,
+    },
+
+    /// Self-contained validator bundle (validator + this CLI + PostgreSQL +
+    /// pgvector): init, start, stop, status, psql, backup, restore, inspect,
+    /// upgrade, receive, deploy. No Docker.
+    Bundle {
+        #[command(subcommand)]
+        command: bundle::BundleCommands,
     },
 }
 
@@ -1293,7 +1302,8 @@ fn banner_kind(cmd: &Commands) -> BannerKind {
         | Commands::Init { .. }
         | Commands::Completions { .. }
         | Commands::Package { .. }
-        | Commands::Deploy { .. } => BannerKind::Silent,
+        | Commands::Deploy { .. }
+        | Commands::Bundle { .. } => BannerKind::Silent,
     }
 }
 
@@ -1923,6 +1933,9 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+        }
+        Commands::Bundle { command } => {
+            bundle::dispatch(command, &cfg, host, yes).await?;
         }
     }
 

@@ -1,0 +1,33 @@
+# managed-by: knishio bundle
+# The bundle's PostgreSQL cluster (system mode). Written by
+# `knishio bundle init --system`; binaries come from the current release.
+
+[Unit]
+Description=KnishIO bundled PostgreSQL
+After=network.target
+
+[Service]
+Type=forking
+User=knishio-pg
+Group=knishio-pg
+RuntimeDirectory=knishio-pg
+RuntimeDirectoryMode=0750
+LogsDirectory=knishio-pg
+Environment=LD_LIBRARY_PATH=/opt/knishio/current/pgsql/lib
+ExecStart=/opt/knishio/current/pgsql/bin/pg_ctl start -D /var/lib/knishio-pg/data -w -t 120 -s
+ExecStop=/opt/knishio/current/pgsql/bin/pg_ctl stop -D /var/lib/knishio-pg/data -m fast -w -t 100 -s
+ExecReload=/opt/knishio/current/pgsql/bin/pg_ctl reload -D /var/lib/knishio-pg/data -s
+PIDFile=/var/lib/knishio-pg/data/postmaster.pid
+TimeoutStartSec=130
+TimeoutStopSec=120
+KillMode=mixed
+Restart=on-failure
+OOMScoreAdjust=-900
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/knishio-pg /run/knishio-pg /var/log/knishio-pg
+
+[Install]
+WantedBy=multi-user.target

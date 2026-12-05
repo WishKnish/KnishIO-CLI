@@ -116,23 +116,28 @@ pub struct EnvOpts<'a> {
     pub ops_bind: &'a str,
 }
 
-pub fn env_content(opts: &EnvOpts) -> Result<String> {
-    let cors_entries: Vec<&str> = opts
-        .cors
+/// Refuse an empty CORS list, or `*`, unless `allow_any` (CORS_ALLOW_ANY_ORIGIN) is set.
+pub(crate) fn validate_cors(cors: &str, allow_any: bool) -> Result<()> {
+    let cors_entries: Vec<&str> = cors
         .split(',')
         .map(str::trim)
         .filter(|origin| !origin.is_empty())
         .collect();
-    if cors_entries.is_empty() && !opts.cors_allow_any_origin {
+    if cors_entries.is_empty() && !allow_any {
         anyhow::bail!(
             "--cors cannot be empty in production (pass explicit origins or --cors '*' --cors-allow-any-origin)"
         );
     }
-    if cors_entries.contains(&"*") && !opts.cors_allow_any_origin {
+    if cors_entries.contains(&"*") && !allow_any {
         anyhow::bail!(
             "--cors '*' in production requires --cors-allow-any-origin (or pass explicit origins)"
         );
     }
+    Ok(())
+}
+
+pub fn env_content(opts: &EnvOpts) -> Result<String> {
+    validate_cors(opts.cors, opts.cors_allow_any_origin)?;
     let ops_bind_trimmed = opts.ops_bind.trim();
     let ops_addr: std::net::SocketAddr = ops_bind_trimmed.parse().map_err(|e| {
         anyhow::anyhow!(
