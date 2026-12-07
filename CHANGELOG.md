@@ -103,6 +103,9 @@
   backup directory, the service units): see the validator's
   `deploy/BARE-METAL-DEPLOYMENT.md` §11, "Moving an existing host to the
   hardened layout".
+- **Security: serde_json 1.0.157** (was 1.0.154) for RUSTSEC-2026-0649 and
+  RUSTSEC-2026-0650, and **url 2.5.9** (was 2.5.8, with form_urlencoded
+  1.2.3) for RUSTSEC-2026-0592; lock-only, within the existing requirements.
 
 ## 0.2.12
 
